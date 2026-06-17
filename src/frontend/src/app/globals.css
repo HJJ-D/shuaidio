@@ -1,0 +1,1204 @@
+@import "tailwindcss";
+
+/* ============================================================
+   MoodDJ design tokens — taken verbatim from docs/mooddj-v3.html
+   ============================================================ */
+:root {
+  --paper:        #d9c9a8;
+  --paper-2:      #c9b791;
+  --paper-dark:   #b8a47e;
+  --ink:          #2a1f15;
+  --ink-soft:     #4a3826;
+  --ink-faded:    #6b5840;
+  --ember:        #d2521f;
+  --ember-bright: #f0691e;
+  --ember-dim:    #8a3a16;
+  --rule:         #8a7654;
+  --grid:         rgba(42, 31, 21, 0.08);
+}
+
+/* Expose tokens to Tailwind utilities (bg-paper, text-ink, font-pixel, ...).
+   In Tailwind v4 there is no tailwind.config.ts — @theme is the config. */
+@theme {
+  --color-paper:        #d9c9a8;
+  --color-paper-2:      #c9b791;
+  --color-paper-dark:   #b8a47e;
+  --color-ink:          #2a1f15;
+  --color-ink-soft:     #4a3826;
+  --color-ink-faded:    #6b5840;
+  --color-ember:        #d2521f;
+  --color-ember-bright: #f0691e;
+  --color-ember-dim:    #8a3a16;
+  --color-rule:         #8a7654;
+
+  /* Fonts wired through next/font CSS variables (set in layout.tsx). */
+  --font-pixel:      var(--font-vt323);
+  --font-typewriter: var(--font-special-elite);
+  --font-mono:       var(--font-jetbrains-mono);
+}
+
+@layer base {
+  html {
+    background: var(--paper);
+    color-scheme: light;
+  }
+  body {
+    font-family: var(--font-mono), ui-monospace, monospace;
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+  }
+  ::selection {
+    background: rgba(210, 82, 31, 0.32);
+    color: var(--paper);
+  }
+}
+
+/* ============================================================
+   PaperBackground — the aged-paper frame used as the app shell.
+   Layered: base gradient → SVG turbulence noise (multiply) → vignette.
+   Token values match docs/mooddj-v3.html .frame exactly.
+   ============================================================ */
+.paper-bg {
+  position: relative;
+  isolation: isolate;
+  background:
+    radial-gradient(ellipse 600px 300px at 80% 10%, rgba(255, 220, 160, 0.08), transparent 60%),
+    radial-gradient(ellipse 400px 200px at 20% 90%, rgba(210, 82, 31, 0.05), transparent 60%),
+    linear-gradient(180deg, #d9c9a8 0%, #c8b691 100%);
+  border: 1px solid #5a4a32;
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.4),
+    0 30px 80px rgba(0, 0, 0, 0.7),
+    inset 0 0 120px rgba(60, 35, 15, 0.35);
+  overflow: hidden;
+}
+
+.paper-bg::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' seed='4'/><feColorMatrix values='0 0 0 0 0.16 0 0 0 0 0.11 0 0 0 0 0.07 0 0 0 0.4 0'/></filter><rect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/></svg>");
+  mix-blend-mode: multiply;
+  opacity: 0.5;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.paper-bg::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 300px 200px at 15% 20%, rgba(80, 40, 10, 0.25), transparent 60%),
+    radial-gradient(ellipse 200px 150px at 95% 75%, rgba(60, 30, 10, 0.30), transparent 60%),
+    radial-gradient(circle at 50% 50%, transparent 40%, rgba(20, 10, 5, 0.5) 100%);
+  pointer-events: none;
+  z-index: 3;
+}
+
+/* Children of .paper-bg must sit above the two overlay layers. */
+.paper-bg > * {
+  position: relative;
+  z-index: 4;
+}
+
+/* ============================================================
+   DashedDivider — the repeating-gradient dash pattern from
+   .hero::after / .gauges-title::after / .tape::before.
+   Two orientations + two dash densities (default 3/3, sparse 4/9).
+   ============================================================ */
+.divider-h {
+  height: 1px;
+  width: 100%;
+  background: repeating-linear-gradient(
+    90deg,
+    var(--rule) 0 3px,
+    transparent 3px 6px
+  );
+}
+.divider-v {
+  width: 1px;
+  align-self: stretch;
+  background: repeating-linear-gradient(
+    180deg,
+    var(--rule) 0 4px,
+    transparent 4px 9px
+  );
+}
+.divider-h.sparse {
+  background: repeating-linear-gradient(
+    90deg,
+    var(--rule) 0 4px,
+    transparent 4px 9px
+  );
+}
+.divider-v.dense {
+  background: repeating-linear-gradient(
+    180deg,
+    var(--rule) 0 3px,
+    transparent 3px 6px
+  );
+}
+
+/* ============================================================
+   ClockPanel — VT323 digits with 6px grid overlay + blinking colon.
+   Values match docs/mooddj-v3.html .clock / .colon exactly.
+   ============================================================ */
+@keyframes blink {
+  50% { opacity: 0.25; }
+}
+
+/* Ember dot pulse — matches docs/mockup.html @keyframes pulse exactly.
+   Used by AgentTraceStrip active step, on-air indicator, robot eyes, etc. */
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50%      { opacity: 0.35; }
+}
+
+.clock-numerals {
+  position: relative;
+  display: inline-block;
+  font-family: var(--font-pixel), monospace;
+  font-size: 116px;
+  line-height: 0.85;
+  letter-spacing: 2px;
+  color: var(--ink);
+  text-shadow:
+    0 0 1px rgba(0, 0, 0, 0.4),
+    1px 1px 0 rgba(0, 0, 0, 0.15);
+}
+.clock-numerals::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.18) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.18) 1px, transparent 1px);
+  background-size: 6px 6px;
+  mix-blend-mode: overlay;
+  pointer-events: none;
+}
+.colon-blink {
+  display: inline-block;
+  animation: blink 1s steps(1) infinite;
+}
+
+/* ============================================================
+   PerceptionGauges — 4 horizontal bars w/ tick marks + mood-box.
+   Values match docs/mooddj-v3.html .gauge-track / .gauge-fill /
+   .gauge-tick exactly.
+   ============================================================ */
+.gauge-track {
+  position: relative;
+  height: 10px;
+  background: rgba(42, 31, 21, 0.15);
+  border: 1px solid rgba(42, 31, 21, 0.25);
+  overflow: hidden;
+}
+.gauge-fill {
+  height: 100%;
+  background: repeating-linear-gradient(
+    90deg,
+    var(--ember) 0 6px,
+    var(--ember-dim) 6px 8px
+  );
+  box-shadow: inset 0 -2px 0 rgba(0, 0, 0, 0.2);
+}
+.gauge-tick {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 1px;
+  background: rgba(42, 31, 21, 0.4);
+}
+.gauge-tick.t25 { left: 25%; }
+.gauge-tick.t50 { left: 50%; }
+.gauge-tick.t75 { left: 75%; }
+
+/* ============================================================
+   AgentTraceStrip — separator + step dots.
+   Values match docs/mockup.html .sep / .stepdot / .step.* exactly.
+   ============================================================ */
+.trace-sep {
+  flex: 0 0 18px;
+  height: 1px;
+  background: repeating-linear-gradient(
+    90deg,
+    var(--rule) 0 3px,
+    transparent 3px 6px
+  );
+}
+.trace-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-faded);
+  opacity: 0.4;
+}
+.trace-dot.done {
+  background: var(--ember-dim);
+  box-shadow: 0 0 4px var(--ember-dim);
+  opacity: 1;
+}
+.trace-dot.active {
+  background: var(--ember-bright);
+  box-shadow: 0 0 8px var(--ember-bright);
+  opacity: 1;
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+/* ============================================================
+   Player — track cover (radial-gradient fallback w/ 4×4 grid
+   overlay) + transport buttons (3-layer 3D shadow stack).
+   Values match docs/mockup.html .cover / .btn exactly.
+   ============================================================ */
+.player-cover {
+  position: relative;
+  width: 92px;
+  height: 92px;
+  border: 1px solid var(--ink-soft);
+  overflow: hidden;
+  background: radial-gradient(
+    circle at 50% 60%,
+    #f8b96a 0%,
+    #c66a1f 30%,
+    #4a2410 70%,
+    #1a0e06 100%
+  );
+  box-shadow: inset 0 0 20px rgba(0, 0, 0, 0.6);
+}
+.player-cover::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(0, 0, 0, 0.15) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 0, 0, 0.15) 1px, transparent 1px);
+  background-size: 4px 4px;
+  pointer-events: none;
+}
+/* When real art is supplied, drop the fallback gradient + grid. */
+.player-cover.has-art {
+  background: #1a0e06 center / cover no-repeat;
+  box-shadow: none;
+}
+.player-cover.has-art::after { content: none; }
+
+.player-btn {
+  border: 1px solid var(--ink-soft);
+  background: linear-gradient(
+    180deg,
+    rgba(42, 31, 21, 0.08),
+    rgba(42, 31, 21, 0.18)
+  );
+  color: var(--ink);
+  cursor: pointer;
+  /* All three layers required: outer drop, top highlight, bottom rim. */
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.15),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.25),
+    0 1px 0 rgba(0, 0, 0, 0.2);
+}
+
+/* ============================================================
+   Console — robot avatar (radial gradient + dual pulsing eyes
+   with 0.3s phase offset so they DON'T blink in sync),
+   stack-tag prefix square, prompt blink cursor, send button.
+   Values match docs/mockup.html .robot / .console-head .meta /
+   .cursor / .send-btn exactly.
+   ============================================================ */
+.robot {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  border: 1px solid var(--ink-soft);
+  border-radius: 8px;
+  background: radial-gradient(
+    circle at 30% 30%,
+    #6a4a2a 0%,
+    #3a2614 60%,
+    #1a0e06 100%
+  );
+  box-shadow: inset 0 0 12px rgba(0, 0, 0, 0.6);
+}
+.robot::before,
+.robot::after {
+  content: "";
+  position: absolute;
+  top: 18px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--ember-bright);
+  box-shadow:
+    0 0 8px var(--ember-bright),
+    0 0 2px var(--ember-bright);
+  animation: pulse 2.4s ease-in-out infinite;
+}
+.robot::before { left: 14px; }
+/* 0.3s offset — eyes must NOT pulse in sync. */
+.robot::after  { right: 14px; animation-delay: 0.3s; }
+
+/* Each stack tag is prefixed with a 5×5 ember-dim square marker. */
+.stack-tag::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-right: 5px;
+  background: var(--ember-dim);
+  transform: translateY(-2px);
+}
+
+/* Prompt blink cursor — 7×14 ember block, 0.9s steps(1). */
+.prompt-cursor {
+  display: inline-block;
+  width: 7px;
+  height: 14px;
+  margin-left: 2px;
+  vertical-align: middle;
+  background: var(--ember);
+  animation: blink 0.9s steps(1) infinite;
+}
+
+.send-btn {
+  background: var(--ember);
+  border: 1px solid var(--ember-dim);
+  color: #f5e7d0;
+  cursor: pointer;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.25);
+}
+
+/* ============================================================
+   Queue — tabular track list. Deliberately LIGHTER (paper-tinted)
+   than TickerTape so the two adjacent panels read as distinct
+   surfaces, not as one continuous block. Values match
+   docs/mockup.html .queue-wrap / .qrow / .reason-chip exactly.
+   ============================================================ */
+.queue-wrap {
+  border: 1px solid var(--rule);
+  /* Same paper family as the frame, but lifted to 0.45 alpha to
+     contrast against the darker TickerTape background above. */
+  background: rgba(217, 201, 168, 0.45);
+}
+.queue-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 14px;
+  font-size: 10px;
+  letter-spacing: 3px;
+  color: var(--ember-dim);
+  border-bottom: 1px dashed var(--rule);
+  background: rgba(42, 31, 21, 0.05);
+}
+.queue-head-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.play-all-btn {
+  margin: 0;
+  padding: 3px 9px;
+  font: inherit;
+  font-size: 10px;
+  letter-spacing: 2px;
+  color: var(--ember);
+  background: rgba(42, 31, 21, 0.06);
+  border: 1px solid var(--ember-dim);
+  cursor: pointer;
+  transition: all 0.18s;
+}
+.play-all-btn:hover {
+  color: var(--paper);
+  background: var(--ember);
+  border-color: var(--ember);
+}
+.queue-list {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 0;
+}
+.qrow {
+  display: grid;
+  grid-template-columns: 24px 18px 1fr auto;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 14px;
+  font-size: 12px;
+  letter-spacing: 0.3px;
+  color: var(--ink);
+}
+.qrow.clickable {
+  cursor: pointer;
+}
+.qrow.clickable:hover {
+  background: rgba(210, 82, 31, 0.06);
+}
+.qrow.clickable:focus-visible {
+  outline: 1px dashed var(--ember);
+  outline-offset: -2px;
+}
+/* Playing row — ember gradient wash that fades to transparent
+   on the right. Must NOT be a flat fill. */
+.qrow.playing {
+  background: linear-gradient(
+    90deg,
+    rgba(210, 82, 31, 0.12),
+    transparent
+  );
+  color: var(--ember);
+}
+.qrow .num {
+  font-family: var(--font-pixel), monospace;
+  font-size: 14px;
+  color: var(--ink-faded);
+}
+.qrow.playing .num { color: var(--ember); }
+.qrow .play-ic {
+  font-size: 10px;
+  color: var(--ember);
+}
+.qrow .title-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.qrow .t-title {
+  font-family: var(--font-typewriter), serif;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.qrow .t-meta {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  font-family: var(--font-pixel), monospace;
+  font-size: 12px;
+  letter-spacing: 1px;
+  color: var(--ink-faded);
+}
+.qrow .dur {
+  font-family: var(--font-pixel), monospace;
+  font-size: 14px;
+  letter-spacing: 1px;
+  color: var(--ink-faded);
+}
+
+/* Reason chips — three variants. Hex values are intentionally
+   off-palette (not in --ember-* / --ink-*) to distinguish the
+   three reason families at a glance. Do NOT replace with tokens. */
+.reason-chip {
+  font-size: 9px;
+  letter-spacing: 1.2px;
+  padding: 1px 5px;
+  border: 1px solid var(--ember-dim);
+  color: var(--ember-dim);
+  background: rgba(210, 82, 31, 0.06);
+}
+.reason-chip.artist { border-color: #8a6a3a; color: #8a6a3a; }
+.reason-chip.hist   { border-color: #5a6a4a; color: #5a6a4a; }
+
+/* ============================================================
+   Titlebar — ON AIR pulsing dot.
+   Values match docs/mockup.html .dot exactly. Win-ctrl hover
+   (ink-faded → ember) is handled inline via Tailwind on the
+   component since the mockup itself has no hover rule.
+   ============================================================ */
+.onair-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ember-bright);
+  box-shadow:
+    0 0 10px var(--ember-bright),
+    0 0 4px var(--ember-bright);
+  animation: pulse 1.6s ease-in-out infinite;
+}
+/* When not on air, freeze the dot and dim it to ember-dim
+   so the row still reads as "off air" rather than "missing". */
+.onair-dot.idle {
+  background: var(--ember-dim);
+  box-shadow: none;
+  animation: none;
+}
+
+/* ============================================================
+   TickerTape — typewriter-ribbon agent feed.
+   Visually distinct from the queue via:
+   (a) horizontal paper-fiber texture in the body background,
+   (b) vertical dashed ember-dim rail on the left,
+   (c) perforated bottom edge (radial-gradient dots).
+   Values match docs/mockup.html .ticker / .tape / .tape-row* exactly.
+   ============================================================ */
+.ticker {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--rule);
+  /* Two-layer background: subtle darkening wash + paper-fiber stripes.
+     The 18px/19px stripe spacing is the key Queue-vs-Ticker tell. */
+  background:
+    linear-gradient(180deg, rgba(20, 12, 6, 0.18), rgba(20, 12, 6, 0.08)),
+    repeating-linear-gradient(
+      0deg,
+      transparent 0 18px,
+      rgba(42, 31, 21, 0.04) 18px 19px
+    );
+}
+
+.ticker-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 14px 8px;
+  border-bottom: 1px dashed var(--rule);
+  background: rgba(42, 31, 21, 0.08);
+}
+/* 折叠态（无 .open）下移除底部虚线，header 自成一行 */
+.ticker:not(.open) .ticker-header {
+  border-bottom: none;
+}
+.ticker-title {
+  /* button reset —— title 现在是折叠开关 */
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10px;
+  letter-spacing: 3px;
+  color: var(--ember);
+  cursor: pointer;
+}
+.ticker-title:hover {
+  color: var(--ember-bright);
+}
+.ticker-caret {
+  font-size: 9px;
+  letter-spacing: 0;
+  color: var(--ember-dim);
+}
+.ticker-count {
+  font-family: var(--font-pixel), monospace;
+  letter-spacing: 0;
+  font-size: 11px;
+  padding: 0 5px;
+  color: var(--paper);
+  background: var(--ember-dim);
+}
+.ticker-title::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  background: var(--ember-bright);
+  box-shadow: 0 0 8px var(--ember-bright);
+  animation: pulse 1.3s ease-in-out infinite;
+}
+/* When not live, kill the pulse and dim the marker to ember-dim. */
+.ticker-title.idle::before {
+  background: var(--ember-dim);
+  box-shadow: none;
+  animation: none;
+}
+.ticker-controls {
+  display: flex;
+  gap: 12px;
+  font-size: 9px;
+  letter-spacing: 1.5px;
+  color: var(--ink-faded);
+}
+.ticker-controls button {
+  margin: 0;
+  padding: 0;
+  background: none;
+  border: none;
+  font: inherit;
+  letter-spacing: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.ticker-controls button:hover {
+  color: var(--ember);
+}
+
+/* The tape body — vertical dashed rail lives in ::before at left: 22px. */
+.tape {
+  position: relative;
+  min-height: 168px;
+  padding: 14px 14px 14px 38px;
+}
+.tape::before {
+  content: "";
+  position: absolute;
+  left: 22px;
+  top: 14px;
+  bottom: 14px;
+  width: 1px;
+  background: repeating-linear-gradient(
+    180deg,
+    var(--ember-dim) 0 3px,
+    transparent 3px 6px
+  );
+  opacity: 0.5;
+}
+
+.tape-row {
+  position: relative;
+  padding: 4px 0;
+  font-family: var(--font-pixel), monospace;
+  font-size: 15px;
+  line-height: 1.25;
+  letter-spacing: 0.5px;
+  transition: all 0.4s ease;
+}
+/* Node dot pinned onto the rail — paper fill + ember-dim ring. */
+.tape-row::before {
+  content: "";
+  position: absolute;
+  left: -19px;
+  top: 11px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--paper);
+  border: 1px solid var(--ember-dim);
+}
+
+/* Now row — ember left-border + horizontal ember wash + bigger glowing node. */
+.tape-row.now {
+  margin-left: -6px;
+  padding-left: 6px;
+  border-left: 2px solid var(--ember);
+  background: linear-gradient(
+    90deg,
+    rgba(210, 82, 31, 0.18),
+    rgba(210, 82, 31, 0)
+  );
+}
+.tape-row.now::before {
+  width: 9px;
+  height: 9px;
+  left: -20px;
+  top: 10px;
+  background: var(--ember-bright);
+  border-color: var(--ember-bright);
+  box-shadow: 0 0 8px var(--ember-bright);
+}
+.tape-row.now .tape-msg {
+  color: var(--ember);
+}
+
+.tape-time {
+  margin-bottom: 1px;
+  font-family: var(--font-mono), monospace;
+  font-size: 9px;
+  letter-spacing: 1.5px;
+  color: var(--ink-faded);
+}
+.tape-msg {
+  color: var(--ink-soft);
+}
+.tape-msg .em {
+  color: var(--ember);
+  font-weight: 500;
+}
+
+/* Progressive fade — older rows recede. CSS-only, no JS. */
+.tape-row:nth-child(1) { opacity: 1; }
+.tape-row:nth-child(2) { opacity: 0.78; }
+.tape-row:nth-child(3) { opacity: 0.55; }
+.tape-row:nth-child(4) { opacity: 0.35; }
+.tape-row:nth-child(5) { opacity: 0.2; }
+/* Now always wins over the fade. */
+.tape-row.now { opacity: 1 !important; }
+
+/* Perforated bottom edge — the other Queue-vs-Ticker tell. */
+.tape-perf {
+  height: 8px;
+  border-top: 1px dashed var(--rule);
+  background-image: radial-gradient(
+    circle 2.5px at 8px 4px,
+    rgba(42, 31, 21, 0.45) 99%,
+    transparent 100%
+  );
+  background-size: 16px 8px;
+  background-repeat: repeat-x;
+}
+
+/* ============================================================
+   LayoutShell — 单列纵向流，紧凑模式专用。
+   原来的右栏 (TickerTape + Queue) 抽到 ActivityDrawer 里覆盖式
+   滑入，不再占用主布局空间，所以 .main 可以缩到 ~680px 宽。
+   ============================================================ */
+.main {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 18px 20px 22px;
+  min-width: 0;
+}
+
+/* ============================================================
+   ActivityDrawer — 右侧滑入抽屉，承载 TickerTape + Queue。
+   绝对定位贴在 paper-bg 内右边缘，width=min(360px, 88vw) 以兼
+   容窄窗口。backdrop 是全屏半透明遮罩，点一下就关。
+   z-index 必须高于 paper-bg::before/::after (z=2/3)。
+   ============================================================ */
+.drawer-backdrop {
+  position: absolute;
+  /* top: 36px 让出 titlebar (h-9)，保证 drag / window-ctrl / 抽屉 toggle 始终能点 */
+  top: 36px;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 20;
+  display: block;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: rgba(20, 12, 6, 0.42);
+  cursor: pointer;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.28s ease, visibility 0s linear 0.28s;
+}
+.drawer-backdrop.open {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 0.28s ease, visibility 0s linear 0s;
+}
+
+.activity-drawer {
+  position: absolute;
+  top: 36px;
+  right: 0;
+  bottom: 0;
+  z-index: 21;
+  width: min(360px, 88vw);
+  display: flex;
+  flex-direction: column;
+  padding: 14px;
+  gap: 14px;
+  background:
+    radial-gradient(ellipse 300px 200px at 80% 10%, rgba(255, 220, 160, 0.06), transparent 60%),
+    linear-gradient(180deg, #d9c9a8 0%, #c4b186 100%);
+  border-left: 1px solid var(--ink-soft);
+  box-shadow: -12px 0 28px rgba(0, 0, 0, 0.35);
+  transform: translateX(100%);
+  transition: transform 0.32s cubic-bezier(0.4, 0, 0.2, 1);
+  overflow-y: auto;
+}
+.activity-drawer.open {
+  transform: translateX(0);
+}
+
+.drawer-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 6px 8px;
+  border-bottom: 1px dashed var(--rule);
+  font-size: 10px;
+  letter-spacing: 3px;
+  color: var(--ember-dim);
+}
+.drawer-title::before {
+  content: "▸ ";
+  color: var(--ember);
+}
+.drawer-close {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+  color: var(--ink-faded);
+  background: transparent;
+  border: 1px solid var(--rule);
+  cursor: pointer;
+  transition: all 0.2s;
+}
+.drawer-close:hover {
+  color: var(--paper);
+  background: var(--ember);
+  border-color: var(--ember-dim);
+}
+
+.drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  /* drawer-body 接管滚动，避免内部组件 (queue/ticker) 自己起多个滚动条 */
+}
+
+/* ============================================================
+   Titlebar drawer-toggle — ▤ QUEUE 按钮，点了打开抽屉。
+   ============================================================ */
+.drawer-toggle {
+  padding: 2px 8px;
+  color: var(--ink-soft);
+  background: transparent;
+  border: 1px solid var(--rule);
+  cursor: pointer;
+  transition: all 0.18s;
+}
+.drawer-toggle:hover {
+  color: var(--paper);
+  background: var(--ember-dim);
+  border-color: var(--ember-dim);
+}
+.drawer-toggle.is-open {
+  color: var(--paper);
+  background: var(--ember);
+  border-color: var(--ember-dim);
+}
+
+/* ============================================================
+   Scrollbars — 全局 Dark Editorial 风格
+   默认 Chromium/Edge/Safari 的滚动条圆胖发光，和棱角分明的
+   纸面美学冲突。重新设计为：
+     - 6px 极细，无按钮
+     - track 透明（让纸面纹路透出来）
+     - thumb 用 --rule (卡其) 半透明融入背景
+     - hover 切到 --ember-dim 暖橙作为强调
+     - 矩形不带圆角
+   ============================================================ */
+
+/* CSS 标准属性 (Firefox 全版本支持；Chromium 121+；Safari 不支持)。
+   目标平台是 Tauri WebView2 (Edge Chromium 148+) 和 Next dev 现代 Chrome，都覆盖。
+   Safari 不在目标平台。下面 ::-webkit-scrollbar-* 给 WebKit/Blink 提供更精细控制。 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(138, 118, 84, 0.55) transparent;
+}
+
+/* 页面级 (html/body) 滚动条完全隐藏 —— 在贴满纸面的窗口里出现的
+   右侧滑块会破坏 paper 美感。!important 是为了压过下面 ::-webkit-scrollbar
+   通用规则在 WebView2 上偶尔出现的层叠异常。滚轮/键盘/触控滚动不受影响。 */
+html,
+body {
+  scrollbar-width: none !important;
+  -ms-overflow-style: none;
+}
+html::-webkit-scrollbar,
+body::-webkit-scrollbar,
+html::-webkit-scrollbar-thumb,
+body::-webkit-scrollbar-thumb,
+html::-webkit-scrollbar-track,
+body::-webkit-scrollbar-track {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+  background: transparent !important;
+}
+
+/* WebKit (Chrome/Edge/Safari/Tauri WebView2) —— 这里能更精细地控制 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+  background: transparent;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(138, 118, 84, 0.55); /* --rule with alpha */
+  border: none;
+  border-radius: 0;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ember-dim);
+}
+
+::-webkit-scrollbar-thumb:active {
+  background: var(--ember);
+}
+
+/* 角落 (出现垂直+水平同时滚动时的小方块) */
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* 隐藏滚动条上下箭头按钮（部分平台默认带） */
+::-webkit-scrollbar-button {
+  display: none;
+}
+
+/* ============================================================
+   MiniPlayer — 始终置顶的迷你播放器窗口 (/mini, Tauri "mini" 窗口)。
+   几何参照 docs/design/mini/moodj-mini.html，配色走项目真实 token。
+   窗口本身 transparent + frameless，圆角靠 .mini-root border-radius。
+   ============================================================ */
+.mini-root {
+  width: 360px;
+  background: var(--paper);
+  border: 1px solid rgba(0, 0, 0, 0.18);
+  border-radius: 10px;
+  overflow: hidden;
+  color: var(--ink);
+  -webkit-user-select: none;
+  user-select: none;
+  font-family: var(--font-mono), ui-monospace, monospace;
+}
+
+/* ---- 状态栏（拖拽区）---- */
+.mini-statusbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 11px;
+  background: var(--paper-2);
+  border-bottom: 1px solid rgba(138, 118, 84, 0.5);
+}
+.mini-lamp {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ember);
+  box-shadow: 0 0 6px var(--ember);
+  animation: pulse 2.4s ease-in-out infinite;
+}
+.mini-onair {
+  font-size: 11px;
+  letter-spacing: 2px;
+  color: var(--ember-dim);
+}
+.mini-meta {
+  font-size: 11px;
+  letter-spacing: 1px;
+  color: var(--ink-soft);
+}
+.mini-grow {
+  flex: 1;
+}
+.mini-expand {
+  width: 26px;
+  height: 22px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid rgba(138, 118, 84, 0.5);
+  border-radius: 5px;
+  color: var(--ink-soft);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.mini-expand:hover {
+  background: var(--paper-dark);
+  border-color: var(--ember);
+  color: var(--ember-dim);
+}
+.mini-expand svg {
+  width: 14px;
+  height: 14px;
+  stroke: currentColor;
+  stroke-width: 2;
+  fill: none;
+}
+
+/* ---- 正在播放 ---- */
+.mini-np {
+  display: flex;
+  gap: 12px;
+  padding: 12px 12px 8px;
+}
+.mini-cover {
+  width: 52px;
+  height: 52px;
+  flex-shrink: 0;
+  border-radius: 7px;
+  background: var(--paper-dark);
+  border: 1px solid rgba(138, 118, 84, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  letter-spacing: 1px;
+  color: var(--ink-soft);
+  background-size: cover;
+  background-position: center;
+}
+.mini-cover.has-art {
+  border-color: var(--ink-soft);
+}
+.mini-npinfo {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.mini-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mini-artist {
+  font-size: 11px;
+  color: var(--ink-soft);
+  letter-spacing: 0.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 3px;
+}
+
+/* ---- 波形 + 时间 ---- */
+.mini-wavewrap {
+  padding: 0 12px;
+}
+.mini-wave {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 22px;
+}
+.mini-wave i {
+  flex: 1;
+  border-radius: 1px;
+  background: var(--paper-dark);
+  transition: background 0.2s;
+  display: block;
+}
+.mini-wave i.on {
+  background: var(--ember);
+}
+.mini-time {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--ink-soft);
+  margin-top: 3px;
+  letter-spacing: 0.5px;
+}
+
+/* ---- 走带 ---- */
+.mini-transport {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 12px 12px;
+}
+.mini-tbtn {
+  width: 40px;
+  height: 34px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--paper-2);
+  border: 1px solid rgba(138, 118, 84, 0.5);
+  border-radius: 6px;
+  color: var(--ink);
+  cursor: pointer;
+  transition: all 0.12s;
+}
+.mini-tbtn:hover {
+  background: var(--paper-dark);
+  border-color: var(--ember);
+}
+.mini-tbtn:active {
+  transform: scale(0.96);
+}
+.mini-tbtn svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
+}
+.mini-like {
+  width: 34px;
+  height: 34px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ember);
+}
+.mini-like svg {
+  width: 17px;
+  height: 17px;
+}
+
+/* ---- DJ 输入 ---- */
+.mini-djbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px 9px 11px;
+  background: var(--paper-2);
+  border-top: 1px solid rgba(138, 118, 84, 0.5);
+}
+.mini-djdot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ember);
+  flex-shrink: 0;
+}
+.mini-djinput {
+  flex: 1;
+  height: 30px;
+  background: transparent;
+  border: none;
+  outline: none;
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 12px;
+  color: var(--ink);
+  letter-spacing: 0.3px;
+  padding: 0;
+}
+.mini-djinput::placeholder {
+  color: var(--ink-soft);
+  opacity: 0.8;
+}
+.mini-send {
+  width: 30px;
+  height: 26px;
+  padding: 0;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--ember);
+  border: 1px solid var(--ember-dim);
+  border-radius: 5px;
+  cursor: pointer;
+  transition: all 0.12s;
+}
+.mini-send:hover {
+  background: var(--ember-dim);
+}
+.mini-send:active {
+  transform: scale(0.94);
+}
+.mini-send svg {
+  width: 12px;
+  height: 12px;
+  fill: var(--paper);
+}
+
+/* 尊重 prefers-reduced-motion：停掉 ON AIR 呼吸灯（布局保持不变）。
+   波形高度本就是静态的，仅进度 tint 变化，无需额外处理。 */
+@media (prefers-reduced-motion: reduce) {
+  .mini-lamp {
+    animation: none;
+  }
+}

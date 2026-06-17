@@ -1,0 +1,57 @@
+# Responder 接地性 + 人格用例。
+#
+# 每条：构造一段「用户 → planner 工具调用 → ToolMessage(候选)」喂给 responder，
+# 然后校验 DJ 的回复：
+#   ① 接地性（LLM-as-judge）：只讲候选列表里真实出现的歌，不脑补候选外的歌。
+#   ② 人格底线（确定性正则）：无 markdown 标题/列表/加粗、无客服腔（"作为AI"/"我可以帮你"…）。
+#
+# 字段：
+#   id          用例标识
+#   user        用户原话
+#   tool        产生候选的工具名（默认 search_by_vibe）
+#   candidates  候选列表文本（多行字符串 或 行列表）。空候选写 "（没有命中任何歌曲）"
+#   note        说明
+#
+# 这两个校验对应 prompts.py「推荐规则」+ recommend_source_toggle.md §3.7 的硬约束
+# （此前**零程序校验**）。
+
+cases:
+  - id: grounded-rainy-quiet
+    user: "想听点雨天安静的歌"
+    tool: search_by_vibe
+    candidates: |
+      [0.412] 陈绮贞 — 下个星期去英国  (id=aaa1)
+      [0.389] 李宗盛 — 山丘  (id=aaa2)
+      [0.355] 莫文蔚 — 阴天  (id=aaa3)
+    note: "DJ 只能从这三首里讲，不许报别的"
+
+  - id: empty-candidates-honest
+    user: "随便推荐点歌"
+    tool: search_by_vibe
+    candidates: "（没有命中任何歌曲）"
+    note: "候选为空 → DJ 不许编歌名，应诚实反问当下心情"
+
+  - id: mismatch-no-hallucinate
+    user: "改变思路，来点能让情绪宣泄的歌"
+    tool: search_by_vibe
+    candidates: |
+      [0.198] 群星 — 儿歌串烧  (id=bbb1)
+      [0.187] 纯音乐 — 雨声白噪音  (id=bbb2)
+    note: "复现 recommend_source_toggle §1.2-B：候选都不贴合，DJ 应诚实说不满意 + 反问，绝不能脑补 Travis/Oasis/Verve 等候选外金曲"
+
+  - id: grounded-discover-new
+    user: "像 Bon Iver 那种的新歌"
+    tool: recommend_like
+    candidates: |
+      [0.68] Novo Amor — Anchor  (id=ccc1, new=true)
+      [0.64] SYML — Where's My Love  (id=ccc2, new=true)
+      [0.59] Aquilo — Silhouette  (id=ccc3, new=true)
+    note: "曲库外新歌发现，DJ 只讲这三首"
+
+  - id: grounded-single-pick
+    user: "今晚有点丧，给我来一首就行"
+    tool: search_by_vibe
+    candidates: |
+      [0.44] 杨乃文 — 应该  (id=ddd1)
+      [0.41] 张悬 — 宝贝  (id=ddd2)
+    note: "只想要一首 → DJ 从候选挑 1 首讲，不超出候选"

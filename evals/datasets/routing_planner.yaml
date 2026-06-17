@@ -1,0 +1,104 @@
+# 规划层回归用例 —— 断言 planner 在给定 intent + 槽位 + 推荐来源模式下，选对了工具。
+#
+# planner 只被 invoke 拿回 AIMessage 看它发起的 tool_calls，**不执行工具**，
+# 所以本层完全离线（不碰 DB / Spotify / CLAP 推理），只花一次 LLM 调用。
+#
+# 字段：
+#   id                用例唯一标识
+#   utterance         用户最新一句（state.messages 末尾的 HumanMessage）
+#   intent            喂给 planner 的 DJState.intent（intent_router 在真实链路里给的值）
+#   pending           已清洗槽位 {artist, track, vibe}（intent_router 产出，planner 直接用）
+#   recommend_source  "discover"（默认）| "library"，决定 planner 能看到哪套推荐工具
+#   expect_tool       断言：planner 必须发起对该工具的调用
+#   forbid_tool       可选：planner 不得调用该工具（验证物理隔离）
+#   source            出处
+#
+# 注意：本层断言的是「选对工具」，不校验参数细节（参数对错另开 eval）。
+
+cases:
+  # ---------- A1 vs A2：点名一首 vs 列艺人 ----------
+  - id: a1-specific-song
+    intent: play_by_name
+    pending: { artist: "周杰伦", track: "晴天" }
+    recommend_source: discover
+    utterance: "放周杰伦的晴天"
+    expect_tool: play_track_by_name
+    source: "planner 决策树 A1"
+
+  - id: a2-artist-list
+    intent: play_by_name
+    pending: { artist: "陈奕迅" }
+    recommend_source: discover
+    utterance: "想听点陈奕迅的歌"
+    expect_tool: list_by_artist
+    source: "planner 决策树 A2"
+
+  # ---------- D1 vs A2：类似的别的新歌 vs 本人的歌 ----------
+  - id: d1-recommend-like
+    intent: play_by_name
+    pending: { artist: "Bon Iver" }
+    recommend_source: discover
+    utterance: "想要像 Bon Iver 那种风格的别的新歌"
+    expect_tool: recommend_like
+    source: "planner 决策树 D1（discover 模式）"
+
+  # ---------- vibe 类按模式分流 ----------
+  - id: vibe-discover
+    intent: recommend
+    pending: { vibe: "雨夜安静的歌" }
+    recommend_source: discover
+    utterance: "想听点雨夜安静的歌"
+    expect_tool: discover_by_vibe
+    forbid_tool: search_by_vibe        # discover 模式不暴露 search_by_vibe
+    source: "recommend_source_toggle.md §3.2 — discover"
+
+  - id: vibe-library
+    intent: recommend
+    pending: { vibe: "雨夜安静的歌" }
+    recommend_source: library
+    utterance: "想听点雨夜安静的歌"
+    expect_tool: search_by_vibe
+    forbid_tool: discover_by_vibe       # library 模式不暴露 discover_by_vibe
+    source: "recommend_source_toggle.md §3.2 — library"
+
+  # ---------- 无参考纯推荐（D2）按模式分流 ----------
+  - id: for-me-discover
+    intent: recommend
+    pending: {}
+    recommend_source: discover
+    utterance: "随便推荐点歌"
+    expect_tool: recommend_for_me
+    source: "planner 决策树 D2（discover）"
+
+  - id: random-library
+    intent: recommend
+    pending: {}
+    recommend_source: library
+    utterance: "随便推点"
+    expect_tool: pick_random_from_library
+    source: "recommend_source_toggle.md §3.4（library）"
+
+  # ---------- 控制 / 负反馈（模式无关）----------
+  - id: control-skip
+    intent: play
+    pending: {}
+    recommend_source: discover
+    utterance: "下一首"
+    expect_tool: skip
+    source: "planner 决策树 E"
+
+  - id: control-pause
+    intent: play
+    pending: {}
+    recommend_source: discover
+    utterance: "暂停一下"
+    expect_tool: pause
+    source: "planner 决策树 E"
+
+  - id: dislike
+    intent: remove
+    pending: {}
+    recommend_source: discover
+    utterance: "这首太难听了，别再推"
+    expect_tool: dislike_recommendation
+    source: "planner 决策树 E — dislike vs remove"

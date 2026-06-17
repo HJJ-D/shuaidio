@@ -1,0 +1,64 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-mooddj_db}
+      POSTGRES_USER: ${POSTGRES_USER:-mooddj}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_in_production}
+    ports:
+      - "5433:5432"   # host 5433 → 容器 5432，避开本地 PG 12
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mooddj-backend:latest
+    # .env 提供密钥（Spotify / LLM keys）；下面 environment 覆盖 DB 主机端口。
+    env_file:
+      - .env
+    environment:
+      # 经宿主端口连到已在运行的 Postgres（mooddj-postgres，映射 5433），
+      # 与「怎么启动 postgres」解耦，不动其数据卷。
+      POSTGRES_HOST: host.docker.internal
+      POSTGRES_PORT: "5433"
+      # 容器内 CLAP 权重路径（下面 volume 挂载）。
+      CLAP_CKPT_PATH: /app/clap_ckpt/music_audioset_epoch_15_esc_90.14.pt
+      # CORS 默认已含 localhost:3100（原生前端），无需改。
+    ports:
+      - "8000:8000"
+    volumes:
+      # 2.3GB 权重 + data（token 缓存 / 感知轴 npz / 预览）运行时挂载，不烘进镜像。
+      - ./clap_ckpt:/app/clap_ckpt:ro
+      - ./data:/app/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # GPU 直通（需 nvidia-container-toolkit + WSL2 GPU 支持）。
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    # 不自启：Docker 仅作打包/演示用，日常开发走本地 run.py（避免抢占 8000 端口）。
+    # 要起容器时手动 `docker compose up -d backend`。
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health').status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 180s   # CLAP 预热 + checkpoint 加载较慢
+
+volumes:
+  pgdata:
+  redisdata:

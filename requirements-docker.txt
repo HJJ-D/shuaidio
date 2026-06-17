@@ -1,0 +1,48 @@
+# MoodDJ 后端 Docker 依赖 —— 版本对齐本地已验证可用的 conda `llm` 环境
+# （2026-06-07 pip freeze 实测）。torch/torchaudio/torchvision 不在这里，
+# 由 Dockerfile 走 PyTorch cu128 index 单独安装（见 Dockerfile）。
+#
+# 注意：现代栈（非 requirements-berzelius.txt 的老 numpy1.23/transformers4.30 pin）。
+# laion-clap 1.1.7 已放宽 pin，可与 numpy 1.26 / transformers 5.x 共存。
+
+# ---- Web 框架 / 服务 ----
+fastapi==0.135.3
+uvicorn[standard]==0.44.0
+httpx==0.28.1
+python-dotenv==1.2.2
+pydantic==2.12.5
+pydantic-settings==2.13.1
+
+# ---- LangGraph / LangChain（pin 死，避免 1.x API 漂移）----
+langgraph==1.1.6
+langgraph-checkpoint-postgres==3.1.0
+langchain==1.2.15
+langchain-core==1.4.0
+langchain-google-genai==4.2.1     # 默认 LLM provider（pyproject 漏列）
+langchain-openai==1.2.1
+langchain-anthropic==1.4.3
+
+# ---- 数据库 ----
+# psycopg(v3) 给 AsyncPostgresSaver 用；psycopg2-binary 给 src/db 同步连接用
+psycopg[binary]==3.3.4
+psycopg-pool==3.3.1
+psycopg2-binary==2.9.12
+pgvector==0.4.2
+sqlalchemy==2.0.49
+
+# ---- Spotify ----
+spotipy>=2.23
+
+# ---- CLAP / ML（运行时需要：检索 + 后台补 embedding + 增量地图）----
+numpy==1.26.4                      # laion-clap 不兼容 numpy 2.x
+laion-clap==1.1.7
+transformers==5.5.3
+tokenizers==0.22.2
+huggingface_hub==1.14.0
+soundfile==0.13.1
+librosa>=0.10.2
+torchlibrosa==0.1.0
+scipy>=1.13,<2
+scikit-learn>=1.4
+umap-learn==0.5.12
+imageio-ffmpeg==0.6.0              # m4a→wav（本地无 system ffmpeg 时的兜底）

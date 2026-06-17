@@ -1,0 +1,98 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+*.egg
+dist/
+build/
+.venv/
+venv/
+env/
+.python-version
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# ---- Node / Frontend ----
+node_modules/
+.next/
+out/
+.turbo/
+*.tsbuildinfo
+next-env.d.ts
+
+# ---- Rust / Tauri (desktop shell build output — can be GBs) ----
+target/
+src/frontend/src-tauri/target/
+src/frontend/src-tauri/gen/
+
+# ---- Environment & secrets ----
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+credentials.json
+*token_cache*
+.spotify_token_cache
+
+# ---- Logs ----
+*.log
+logs/
+.claude-dev.log
+
+# ---- IDE / Editor ----
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ---- Claude Code (machine-local: settings leak absolute paths / allowlists) ----
+.claude/
+
+# ---- Local data (本地数据，整体不入 git) ----
+# CLAUDE.md: data/ 为本地数据，不入 git
+data/
+# audio / preview clips anywhere
+*.wav
+*.mp3
+*.flac
+*.m4a
+
+# ---- Caches ----
+.hf_cache/
+.cache/
+
+# ---- Model checkpoints ----
+clap_ckpt/
+*.pt
+*.ckpt
+*.npz
+*.npy
+
+# ---- OS ----
+.DS_Store
+Thumbs.db
+
+# ---- Docker ----
+docker-compose.override.yml
+
+# =====================================================================
+# Internal dev / design docs — kept locally, NOT published to GitHub.
+# 开发/设计文档：本地保留，不上传。需要哪份当作品集展示，就在下面加一行
+#   !docs/<file>.md   或删掉对应忽略行。
+# =====================================================================
+# AI-agent instruction files (contain local env paths / dev notes)
+CLAUDE.md
+AGENTS.md
+# Root planning docs (Chinese design drafts)
+/MoodDJ_*.md
+# Everything under docs/ is internal EXCEPT the public setup guide and
+# the screenshots/ folder used by the README (demo GIF, library map, …).
+/docs/*
+!/docs/SETUP.md
+!/docs/screenshots/

@@ -1,0 +1,93 @@
+# Reflector 行为用例 —— 测「agent 反思」的关键分支决策。
+#
+# 给 reflector 构造一段「用户 → 工具调用 → ToolMessage(工具输出)」+ reflection_count，
+# 校验它给出的 reflection_action（ok / retry / cap），必要时校验 note / revised_query。
+#
+# 字段：
+#   id                   用例标识
+#   user                 用户原话（judge 判断需求是否 vibe 类时要用）
+#   tool                 上一步工具名
+#   tool_args            该工具调用参数（search_by_vibe 的 query 等，供 reflector 提取）
+#   tool_output          工具返回的文本（候选列表 / REFERENCE_NOT_FOUND / 空）
+#   pending              DJState.pending_request（艺人兜底换路要用 artist）
+#   reflection_count     已尝试次数（测达上限 cap）
+#   expect_action        断言：ok / retry / cap
+#   expect_note_contains 可选：reflection_note 应包含的子串
+#   expect_revised_query 可选 true：应给出英文 revised_query
+#
+# 对应 docs/conversation_context.md §2.C + src/agent/nodes/reflector.py。
+
+cases:
+  # ---------- 按名找歌 not_found → 强制换 list_by_artist 重试（Bug A 兜底）----------
+  - id: ref-notfound-reroute-to-listartist
+    user: "来点 Green Day 的歌"
+    tool: play_track_by_name
+    tool_args: { query: "Green Day" }
+    tool_output: "REFERENCE_NOT_FOUND: Green Day"
+    pending: { artist: "Green Day" }
+    reflection_count: 0
+    expect_action: retry
+    expect_note_contains: "list_by_artist"
+
+  # ---------- 已经是 list_by_artist 还 not_found → 放弃，交 responder 反问 ----------
+  - id: ref-notfound-giveup
+    user: "来点 Zxqwv 乐队的歌"
+    tool: list_by_artist
+    tool_args: { artist: "Zxqwv" }
+    tool_output: "REFERENCE_NOT_FOUND: Zxqwv"
+    pending: { artist: "Zxqwv" }
+    reflection_count: 0
+    expect_action: ok
+
+  # ---------- recommend_like 永不 retry（决策 1：候选不足由 tool 附说明）----------
+  - id: ref-recommend-like-never-retry
+    user: "像 Bon Iver 那种的新歌"
+    tool: recommend_like
+    tool_args: { reference: "Bon Iver" }
+    tool_output: |
+      [0.68] Novo Amor — Anchor  (id=ccc1, new=true)
+      [0.64] SYML — Where's My Love  (id=ccc2, new=true)
+    reflection_count: 0
+    expect_action: ok
+
+  # ---------- vibe 类 + 候选贴合 → ok ----------
+  - id: ref-vibe-good-ok
+    user: "想听点雨天安静的歌"
+    tool: search_by_vibe
+    tool_args: { query: "rainy day quiet acoustic melancholy guitar" }
+    tool_output: |
+      [0.42] 陈绮贞 — 下个星期去英国  (id=aaa1)
+      [0.39] 李宗盛 — 山丘  (id=aaa2)
+      [0.36] 莫文蔚 — 阴天  (id=aaa3)
+    reflection_count: 0
+    expect_action: ok
+
+  # ---------- 非-vibe 需求误走了 CLAP → 早退 cap，不浪费重试配额 ----------
+  - id: ref-nonvibe-early-cap
+    user: "我想听陈奕迅"
+    tool: search_by_vibe
+    tool_args: { query: "warm cantonese male vocal ballad" }
+    tool_output: |
+      [0.15] 群星 — 儿歌  (id=zzz1)
+      [0.12] 纯音乐 — 白噪音  (id=zzz2)
+    reflection_count: 0
+    expect_action: cap
+
+  # ---------- vibe 类 + 0 候选 + 还有预算 → retry 并给新 query ----------
+  - id: ref-vibe-empty-retry
+    user: "想听点适合深夜独自散步的歌"
+    tool: search_by_vibe
+    tool_args: { query: "late night solo walk ambient" }
+    tool_output: "（没有命中任何歌曲）"
+    reflection_count: 0
+    expect_action: retry
+    expect_revised_query: true
+
+  # ---------- 已达重试上限 → 强制 cap 收尾 ----------
+  - id: ref-maxed-out-cap
+    user: "想听点情绪宣泄的"
+    tool: search_by_vibe
+    tool_args: { query: "cathartic emotional release intense" }
+    tool_output: "（没有命中任何歌曲）"
+    reflection_count: 2
+    expect_action: cap
