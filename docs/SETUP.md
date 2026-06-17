@@ -149,6 +149,13 @@ pip install --upgrade pip
 pip install -e ".[ml]"
 ```
 
+> **Want the exact versions this project is verified on?** Use the pinned
+> [`requirements.txt`](../requirements.txt) instead — it's a `pip freeze` snapshot of the
+> working conda env. Install PyTorch from the PyTorch index first (see the file header),
+> then `pip install -r requirements.txt`.
+> 🇨🇳 想要逐版本锁定、与开发环境完全一致，用根目录的 `requirements.txt`（先按文件头装 torch，
+> 再 `pip install -r requirements.txt`）。
+
 > **GPU torch (optional but recommended).** `pip install -e ".[ml]"` gives you CPU torch.
 > For an NVIDIA GPU, install the CUDA build *first* (then the line above won't override it):
 > ```bash

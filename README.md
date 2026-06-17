@@ -243,7 +243,7 @@ cp .env.example .env                              # Spotify id/secret + an LLM k
 cp src/frontend/.env.local.example src/frontend/.env.local
 
 # 2. Deps + CLAP weights + database
-pip install -e ".[ml]"
+pip install -e ".[ml]"                            # or: pip install -r requirements.txt (exact pins)
 mkdir -p clap_ckpt && curl -L -o clap_ckpt/music_audioset_epoch_15_esc_90.14.pt \
   https://huggingface.co/lukewys/laion_clap/resolve/main/music_audioset_epoch_15_esc_90.14.pt
 docker compose up -d postgres
