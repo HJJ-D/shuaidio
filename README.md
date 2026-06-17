@@ -13,6 +13,10 @@ titles), and plays them with a reason. It also draws your whole library as an ex
 <!-- TODO: add a hero GIF here — docs/screenshots/demo.gif (chat → recommend → play) -->
 <!-- TODO: add docs/screenshots/map.png (the library map) -->
 
+> **▶ Getting started:** MoodDJ is self-hosted — it runs on your machine with your own Spotify
+> library and API keys. The full clone-to-run walkthrough (EN / 中文) is in
+> **[docs/SETUP.md](docs/SETUP.md)**.
+
 ---
 
 ## Why this exists (and why it's harder than it looks)
@@ -35,20 +39,48 @@ The result is a system that genuinely *listens* to the music rather than reading
 
 ## What it can do
 
-- 🎙️ **Conversational DJ** — multi-turn chat that infers mood and context, narrates *why* it
-  picks each track, and streams its responses token-by-token.
-- 🔎 **Search your library by vibe** — `"like a song you'd hear in a rainy café"` → CLAP text
-  encoder → cosine search over your audio embeddings. Cross-language, description-based.
-- 🧭 **Library map** — all your tracks projected to 2D (UMAP) and grouped into 16
-  auto-named clusters (e.g. *月光旧歌*, *电光疾行*, *失控引擎*). Hover, click to play, and see
-  each song's **CLAP nearest neighbors** live.
-- 🆕 **New likes auto-join the map** — like a song (here or on any Spotify device) and it gets
-  a CLAP embedding + a map position automatically, no rebuild.
-- 🤝 **Personalized recommendations** — `recommend_for_me` builds a taste profile from your
-  recent listening (top artists, completion rates, cluster distribution, time-of-day) and
-  finds new songs *outside* your library.
-- ▶️ **Full playback** — plays in-window via the Spotify Web Playback SDK (the app registers
+- 🎙️ **Talk to it instead of curating** — built for people who *never* make playlists. Say
+  *"some songs for working out"* or *"quiet rainy-night indie"* and it infers the mood and
+  context, picks tracks, narrates *why* it chose each one, and streams its reply token-by-token.
+- 🔎 **Two engines surface your own library** — your liked songs are reachable by **CLAP**
+  (cross-modal audio retrieval: a natural-language vibe → cosine search over audio embeddings,
+  cross-language and tag-free) *and* steered by an **LLM** that reads your mood plus an objective
+  per-track audio profile. No manual playlists, no genre tags.
+- 🧭 **See your taste as a map** — every track projected to 2D (UMAP) and grouped into 16
+  auto-named clusters (*月光旧歌*, *电光疾行*, *失控引擎*…). Hover, click to play, and watch each
+  song's **CLAP nearest neighbors** light up. New likes auto-join the map — no rebuild.
+- 🌐 **Strong out-of-library discovery, two ways** — an **LLM-direct** path
+  (`recommend_like` / `recommend_for_me` / `discover_by_vibe`) *and* a **last.fm
+  collaborative-filtering** "deep discover" (real-listener co-occurrence recall → ranking) that
+  surfaces songs the LLM alone would never name.
+- 🎛️ **You control the source** — an explicit toggle scopes every request to *your library* or
+  *new discovery* (no silent route drift), and a radio mode auto-refills the queue when it runs dry.
+- ▶️ **Full in-window playback** — plays via the Spotify Web Playback SDK (the app registers
   itself as a Spotify Connect device) and can hand off to your phone / speakers.
+
+### Capabilities at a glance
+
+```mermaid
+flowchart LR
+    DJ([Conversational DJ<br/>mood + context])
+    subgraph YOUR["Your liked library"]
+      V1[Vibe search · CLAP]
+      V2[Taste map · UMAP + clusters]
+      V3[Play by name / artist · surprise-me]
+    end
+    subgraph OUT["Out-of-library discovery"]
+      D1[LLM-direct<br/>recommend_like / _for_me / by_vibe]
+      D2[last.fm CF<br/>deep_discover]
+    end
+    subgraph CTRL["Controls & feedback"]
+      C1[Source toggle: library / discover]
+      C2[Radio auto-continue]
+      C3[like · dislike · remove]
+    end
+    DJ --> YOUR
+    DJ --> OUT
+    DJ --> CTRL
+```
 
 ---
 
@@ -59,18 +91,20 @@ flowchart TD
     U[User] -->|chat / SSE| API[FastAPI backend]
     subgraph Agent["LangGraph stateful agent"]
       IR[intent_router] --> CE[context_enricher] --> PL[planner]
-      PL --> EX[executor / tools] --> RF[reflector]
+      PL --> EX[executor · 14 tools] --> RF[reflector]
       RF -->|retry| PL
-      RF --> RS[responder]
+      RF --> RS[responder · DJ persona]
     end
     API --> Agent
+    TG[/recommend-source toggle<br/>library · discover/] -. scopes tools .-> PL
     EX -->|CLAP text→vec| PG[(PostgreSQL + pgvector)]
     EX -->|playback / library| SP[Spotify Web API]
+    EX -->|CF recall| LF[last.fm API]
+    EX -->|preview recovery| IT[iTunes Search API]
     Agent -.checkpointer.-> PG
     FE[Next.js + Tauri desktop] -->|Web Playback SDK| SP
     FE -->|SSE / REST| API
-    FE -->|D3 scatter| MAP[Library map]
-    MAP --> PG
+    FE -->|D3 map| MAP[Library map] --> PG
 ```
 
 The agent is a **custom LangGraph `StateGraph`** (not the prebuilt ReAct agent): a router
@@ -108,15 +142,28 @@ it doesn't guess a song's mood from its title.
 - Rendered as **SVG + d3-zoom** (d3 is the gesture source only; React owns the DOM). The 1,248
   base points are memoized so pan/zoom only mutates one `<g transform>`.
 
-### 4. Personalization without over-fitting
-A view-based **memory layer** computes a recent-listening summary and a taste centroid (with
-fatigue weighting + recency decay). A key honest finding: **CLAP re-ranking by the taste
-centroid was near-useless** — averaging a diverse library produces a washed-out vector with no
-discrimination. So `recommend_for_me` relies on injecting the profile into the LLM prompt
-(which *does* produce on-taste candidates) and skips the centroid rerank. CLAP rerank stays
-where it earns its keep: reference-based (`recommend_like`) and vibe search.
+### 4. Recommendation: the right signal for each job
+Out-of-library discovery runs on **two engines**, chosen deliberately after offline validation:
+- **LLM-direct** (`recommend_like`, `recommend_for_me`, `discover_by_vibe`): a recent-listening
+  profile (top artists, completion rates, cluster distribution, time-of-day) is injected into the
+  prompt, which reliably yields on-taste candidates.
+- **last.fm collaborative filtering** (`deep_discover`): seeds → real-listener co-occurrence
+  recall → co-occurrence-weighted ranking with per-artist diversity caps. This captures the
+  "taste" dimension audio similarity simply can't see.
 
-### 5. Engineering around platform reality
+Two honest findings shaped this. A leave-one-out test showed **CLAP audio similarity is useless
+as a taste gate** (AUC ≈ 0.5 — the LLM's picks already sit in the library's timbral neighborhood),
+and **re-ranking by an averaged taste centroid washes out** on a diverse library. So CLAP is kept
+only where it provably earns its place — in-library vibe search, the map, and reference-based
+rerank (`recommend_like`) — never as a taste filter.
+
+### 5. Explicit control over implicit routing
+A **recommend-source toggle** (library vs. discover) physically swaps which tool set the planner
+can see, instead of hoping the LLM routes correctly — *explicit control > implicit guessing*. The
+"deep discover" button likewise **force-calls** its tool rather than leaving it to the planner,
+and radio mode reuses the same source setting to auto-refill the queue when it empties.
+
+### 6. Engineering around platform reality
 - iTunes preview recovery + on-device CLAP encode pipeline (idempotent, with a `no_preview`
   failure cache) so newly-liked songs auto-acquire embeddings in the background.
 - Library membership is the source of truth via `in_liked_songs`, kept in sync with Spotify's
@@ -128,28 +175,34 @@ where it earns its keep: reference-based (`recommend_like`) and vibe search.
 
 | Layer | Tech |
 |---|---|
-| Backend | FastAPI, Python 3.11+, SSE streaming |
-| Agent | LangGraph (custom `StateGraph`), provider-agnostic LLM factory (OpenAI / Anthropic / Google) |
+| Backend | FastAPI, Python 3.10/3.11, SSE streaming |
+| Agent | LangGraph (custom `StateGraph`), provider-agnostic LLM factory (Google / OpenAI / Anthropic) |
 | ML | LAION-CLAP + PyTorch; UMAP + scikit-learn (KMeans) |
 | Data | PostgreSQL + pgvector (HNSW) |
 | Frontend | Next.js 16, React 19, Tailwind v4, d3-zoom |
 | Desktop | Tauri 2 (Rust shell + WebView2) |
-| Music | Spotify Web API + Web Playback SDK; iTunes Search API (preview recovery) |
+| Music & discovery | Spotify Web API + Web Playback SDK; last.fm API (CF recall); iTunes Search API (preview recovery) |
 
 ---
 
-## The agent's tools (10)
+## The agent's 14 tools
 
-| Tool | Purpose |
-|---|---|
-| `search_by_vibe` | CLAP text→vector search over the liked library |
-| `play_track_by_name` | Resolve & play a specific song / artist (Spotify search) |
-| `list_by_artist` | Browse an artist's tracks |
-| `recommend_like` | "More like *X*" — LLM candidates + CLAP rerank, out-of-library |
-| `recommend_for_me` | Profile-driven personalized discovery |
-| `play_song` / `pause` / `skip` | Playback control (+ play-history capture) |
-| `dislike_recommendation` | Soft negative feedback (exclude from future) |
-| `remove_from_library` | Delete from Spotify Liked Songs (HITL-confirmed) |
+Recommendation tools are **physically split by source mode** so the planner can't drift between
+"search my library" and "discover new music"; the rest are mode-independent and always available.
+
+| Mode | Tool | Purpose |
+|---|---|---|
+| **Library** | `search_by_vibe` | CLAP text→vector search over your liked songs |
+| **Library** | `pick_random_from_library` | Surprise-me from the library |
+| **Discover** | `discover_by_vibe` | LLM generates vibe-matched songs outside the library |
+| **Discover** | `recommend_like` | "More like *X*" — LLM candidates + CLAP rerank |
+| **Discover** | `recommend_for_me` | Profile-driven personalized discovery |
+| **Discover** | `deep_discover` | last.fm CF recall + ranking (button-triggered, force-called) |
+| Any | `play_track_by_name` | Resolve & play a specific song / artist (Spotify search) |
+| Any | `list_by_artist` | An artist's tracks via LLM recall + Spotify verification |
+| Any | `play_song` / `pause` / `skip` / `now_playing` | Playback control (+ play-history capture) |
+| Any | `dislike_recommendation` | Soft negative feedback (exclude from future) |
+| Any | `remove_from_library` | Delete from Spotify Liked Songs (HITL-confirmed) |
 
 ---
 
@@ -160,7 +213,7 @@ src/
   agent/         # LangGraph graph, nodes, tools, DJ persona, playback state
   services/
     clap/        # CLAP encoder
-    recommendation/  # reference resolver, LLM candidates, rerank, user profile
+    recommendation/  # LLM candidates, rerank, user profile, last.fm CF (deep_discover)
     memory/      # recent summary, taste vector, cooldown/exclusion views
     clustering/  # incremental map placement
     spotify/     # OAuth, playback
@@ -221,7 +274,7 @@ cd src/frontend && npm install && npm run tauri dev   # desktop app
 | CLAP semantic index | ✅ |
 | LLM library organization (tag / cluster / map) | ✅ |
 | DJ agent core (LangGraph, HITL, streaming) | ✅ |
-| Recommendation + feedback loop | ✅ core; diversity controls in progress |
+| Recommendation + feedback loop | ✅ in-library + LLM-direct + last.fm CF; diversity controls in progress |
 | Frontend (chat, player, map) | ✅ |
 | Packaging (backend Docker ✅ GPU/CLAP; demo) | 🚧 in progress |
 
@@ -233,6 +286,9 @@ cd src/frontend && npm install && npm run tauri dev   # desktop app
   no learned recommender — an LLM with a good prompt beats a fragile model at this scale.
 - **Verify the centerpiece, then be honest about it.** End-to-end testing revealed the taste
   centroid was orthogonal noise; the fix was to *stop* using CLAP rerank where it didn't help.
+- **Use the signal that works.** A leave-one-out test proved CLAP audio similarity is a poor
+  taste gate (AUC ≈ 0.5), so out-of-library discovery leans on last.fm collaborative filtering
+  while CLAP stays on the jobs it's measurably good at.
 - **Cross-cluster naming > per-cluster naming** when your data is lopsided.
 - **The DB is the progress state.** Long LLM batch jobs (tagging) resume by querying what's
   already done — no separate checkpoint files.
