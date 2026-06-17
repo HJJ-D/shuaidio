@@ -46,8 +46,9 @@ The result is a system that genuinely *listens* to the music rather than reading
   (cross-modal audio retrieval: a natural-language vibe → cosine search over audio embeddings,
   cross-language and tag-free) *and* steered by an **LLM** that reads your mood plus an objective
   per-track audio profile. No manual playlists, no genre tags.
-- 🧭 **See your taste as a map** — every track projected to 2D (UMAP) and grouped into 16
-  auto-named clusters (*月光旧歌*, *电光疾行*, *失控引擎*…). Hover, click to play, and watch each
+- 🧭 **See your taste as a map** — every track projected to 2D (UMAP) and grouped into
+  auto-named clusters (*月光旧歌*, *电光疾行*, *失控引擎*…). The cluster count adapts to your
+  library (chosen by silhouette score, not fixed). Hover, click to play, and watch each
   song's **CLAP nearest neighbors** light up. New likes auto-join the map — no rebuild.
 - 🌐 **Strong out-of-library discovery, two ways** — an **LLM-direct** path
   (`recommend_like` / `recommend_for_me` / `discover_by_vibe`) *and* a **last.fm
