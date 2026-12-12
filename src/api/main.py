@@ -71,10 +71,14 @@ async def lifespan(app: FastAPI):
     dsn = get_dsn_url()
     saver_cm = AsyncPostgresSaver.from_conn_string(dsn)
     saver = await saver_cm.__aenter__()
+    long_term_memory_task: asyncio.Task[None] | None = None
     try:
         # setup() 会创建 checkpoint 相关表（幂等）
         await saver.setup()
         app.state.checkpointer = saver
+        from src.db.migrate import upgrade_database
+
+        await asyncio.to_thread(upgrade_database)
 
         print("[lifespan] 构建 agent ...")
         app.state.agent = build_agent(checkpointer=saver)
@@ -94,9 +98,19 @@ async def lifespan(app: FastAPI):
         )
 
         start_reconcile_missing_embeddings()
+        print("[lifespan] 启动场景记忆归纳任务...")
+        from src.services.memory.file_memory import maintain_file_memory
+
+        long_term_memory_task = asyncio.create_task(maintain_file_memory(), name="file-memory")
         print("[lifespan] 就绪。")
         yield
     finally:
+        if long_term_memory_task is not None:
+            long_term_memory_task.cancel()
+            try:
+                await long_term_memory_task
+            except asyncio.CancelledError:
+                pass
         await saver_cm.__aexit__(None, None, None)
 
 

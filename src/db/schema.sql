@@ -162,6 +162,46 @@ CREATE INDEX IF NOT EXISTS idx_play_history_track_started
     ON play_history (track_id, started_at DESC);
 
 -- ---------------------------------------------------------------------------
+-- long_term_memories: 可解释、可回溯的长期偏好
+--
+-- 与 play_history / user_events（原始事实）分层：这张表只存每日归纳后仍然
+-- 成立的结论，供 Agent 自然地“记得”。memory_key 保证重复运行任务不会制造
+-- 重复记忆；evidence 保留计数和阈值，方便调参与排查。
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS long_term_memories (
+    id                BIGSERIAL PRIMARY KEY,
+    memory_key        TEXT NOT NULL UNIQUE,
+    memory_type       VARCHAR(64) NOT NULL,
+                        -- artist_affinity | genre_affinity | avoid_track |
+                        -- mood_genre_affinity | explicit_preference
+    subject           TEXT NOT NULL,
+    memory_text       TEXT NOT NULL,
+    polarity          SMALLINT NOT NULL DEFAULT 1 CHECK (polarity IN (-1, 1)),
+    confidence        REAL NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
+    source            VARCHAR(32) NOT NULL,
+                        -- behavioral_digest | explicit_statement
+    evidence          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    first_observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_observed_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    active            BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_long_term_memories_active
+    ON long_term_memories (active, polarity DESC, confidence DESC, updated_at DESC);
+
+-- 每日任务的幂等 / 失败重试记录。单用户项目仍保留此表，避免多进程部署时重复归纳。
+CREATE TABLE IF NOT EXISTS long_term_memory_runs (
+    run_date          DATE PRIMARY KEY,
+    status            VARCHAR(16) NOT NULL CHECK (status IN ('running', 'succeeded', 'failed')),
+    started_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at      TIMESTAMPTZ,
+    candidate_count   INTEGER NOT NULL DEFAULT 0,
+    error             TEXT
+);
+
+-- ---------------------------------------------------------------------------
 -- artists：艺人 + Spotify genres（Phase 4.3 Step 0）
 --
 -- 用途：

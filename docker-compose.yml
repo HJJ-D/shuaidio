@@ -6,7 +6,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-mooddj}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_in_production}
     ports:
-      - "5433:5432"   # host 5433 → 容器 5432，避开本地 PG 12
+      - "127.0.0.1:5434:5432"  # MoodDJ 专用；5433 留给 pet-assistance-rag
     volumes:
       - pgdata:/var/lib/postgresql/data
 
@@ -26,10 +26,10 @@ services:
     env_file:
       - .env
     environment:
-      # 经宿主端口连到已在运行的 Postgres（mooddj-postgres，映射 5433），
+      # 经宿主端口连到 MoodDJ 的 pgvector（映射 5434），
       # 与「怎么启动 postgres」解耦，不动其数据卷。
       POSTGRES_HOST: host.docker.internal
-      POSTGRES_PORT: "5433"
+      POSTGRES_PORT: "5434"
       # 容器内 CLAP 权重路径（下面 volume 挂载）。
       CLAP_CKPT_PATH: /app/clap_ckpt/music_audioset_epoch_15_esc_90.14.pt
       # CORS 默认已含 localhost:3100（原生前端），无需改。
@@ -60,5 +60,7 @@ services:
       start_period: 180s   # CLAP 预热 + checkpoint 加载较慢
 
 volumes:
+  # 复用已有 MoodDJ 数据卷，避免与 Pet 项目或新空库混淆。
   pgdata:
+    name: mooddj-pgdata
   redisdata:

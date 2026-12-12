@@ -8,6 +8,12 @@
 
 from src.services.memory.cooldown import get_recent_skipped_ids
 from src.services.memory.exclusion import build_exclusion_set
+from src.services.memory.long_term import (
+    LongTermMemory,
+    format_long_term_for_prompt,
+    get_long_term_memories,
+    record_explicit_preferences,
+)
 from src.services.memory.recent_summary import (
     RecentSummary,
     format_for_prompt,
@@ -21,11 +27,15 @@ from src.services.memory.vibe_label import derive_vibe_label
 
 __all__ = [
     "RecentSummary",
+    "LongTermMemory",
     "TasteVectorMeta",
     "build_exclusion_set",
     "compute_user_taste_vector",
     "derive_vibe_label",
     "format_for_prompt",
+    "format_long_term_for_prompt",
+    "get_long_term_memories",
     "get_recent_skipped_ids",
     "get_recent_summary",
+    "record_explicit_preferences",
 ]
