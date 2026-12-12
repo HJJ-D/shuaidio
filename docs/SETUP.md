@@ -1,5 +1,19 @@
 # MoodDJ — Setup Guide / 上手指南
 
+# 启动（先确保 postgres 在跑）
+docker start mooddj-postgres
+docker compose up -d backend
+
+# 看启动日志（CLAP 加载 ~30-60s 才 ready）
+docker logs shuaidio-backend-1 -f
+
+# 停止
+docker compose stop backend
+
+cd src/frontend
+npm run tauri dev
+
+
 This guide takes you from a fresh `git clone` to a running app. It is **bilingual**:
 English is primary, with 中文 notes on the steps that bite people.
 
@@ -79,17 +93,17 @@ cd mooddj
    **Create app**.
 2. **Redirect URI** — add **exactly**:
    ```
-   http://localhost:8888/callback
+   http://127.0.0.1:8888/callback
    ```
    It must match `SPOTIFY_REDIRECT_URI` in `.env` character-for-character, or OAuth fails
    with `INVALID_CLIENT: Invalid redirect URI`.
    🇨🇳 回调地址必须与 `.env` 里 **一字不差**，否则授权报错。
 3. Under **Which API/SDKs** tick **Web API** and **Web Playback SDK**.
 4. Copy the **Client ID** and **Client Secret**.
-5. **Add yourself as a user.** A new app is in *Development Mode* — only allowlisted users
-   can authorize it (max 25). Go to **Settings → User Management** and add the email of the
+5. **Add yourself as a user.** Personal-tier apps require an allowlisted account.
+   Go to **Settings → User Management** and add the email of the
    Spotify account you'll log in with. **Skip this and OAuth returns 403.**
-   🇨🇳 新应用处于开发模式，必须在 *User Management* 把自己的 Spotify 邮箱加进白名单，
+   🇨🇳 Personal 应用必须在 *User Management* 把自己的 Spotify 邮箱加进白名单，
    否则授权 403。
 
 ### 3.2 LLM provider key
@@ -98,11 +112,14 @@ Pick **one** and set `LLM_PROVIDER` accordingly in `.env`:
 
 | Provider | `LLM_PROVIDER` | Get a key |
 |---|---|---|
-| Google Gemini *(default)* | `google` | https://aistudio.google.com/apikey |
-| OpenAI | `openai` | https://platform.openai.com/api-keys |
+| OpenAI `gpt-5.4-mini` *(default)* | `openai` | https://platform.openai.com/api-keys |
+| 智谱 `glm-4-flash` | `zhipu` | https://open.bigmodel.cn/usercenter/apikeys |
+| Google Gemini | `google` | https://aistudio.google.com/apikey |
 | Anthropic | `anthropic` | https://console.anthropic.com/ |
 
 The agent and the offline tagging/naming steps all read this provider transparently.
+When using `zhipu`, set `ZHIPUAI_API_KEY`; its default OpenAI-compatible endpoint is
+`https://open.bigmodel.cn/api/paas/v4/`.
 
 ### 3.3 last.fm key (optional)
 
@@ -125,7 +142,45 @@ cp src/frontend/.env.local.example src/frontend/.env.local
 🇨🇳 `.env` 已在 `.gitignore` 中，切勿提交密钥。
 
 The default Postgres values in `.env.example` already match `docker-compose.yml`
-(host port **5433**, db `mooddj_db`). Change the password for anything non-local.
+(host port **5434**, db `mooddj_db`). Change the password for anything non-local.
+
+### Optional LangSmith tracing / 可选的 LangSmith 追踪
+
+In your EU LangSmith workspace, register an agent with the identifier `mooddj` and
+create an API key from that workspace. Add these values to the backend `.env`.
+在 LangSmith 的 EU 工作区注册标识符为 `mooddj` 的 Agent，并在同一工作区创建 API key。
+把以下变量加到后端 `.env`。
+
+```dotenv
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=your_langsmith_api_key
+LANGSMITH_ENDPOINT=https://eu.api.smith.langchain.com
+LANGSMITH_AGENT_ID=mooddj
+LANGSMITH_AGENT_ENVIRONMENT=local
+LANGSMITH_HIDE_INPUTS=true
+LANGSMITH_HIDE_OUTPUTS=true
+```
+
+Remove any `LANGSMITH_PROJECT`, `LANGCHAIN_PROJECT`, or `LANGCHAIN_SESSION` settings.
+Restart the local backend or run `docker compose up -d --build backend`. Send a chat
+message, then select `mooddj` → **Tracing** → **Local** in LangSmith. The trace shows
+graph nodes, model and tool calls, latency, and errors. Turns and approval resumes
+share a thread ID. Each terminal session has its own thread and the `cli` tag.
+
+移除旧的 `LANGSMITH_PROJECT`、`LANGCHAIN_PROJECT` 或 `LANGCHAIN_SESSION`。重启本地后端，或用
+`docker compose up -d --build backend` 更新容器。发一条消息后，在 LangSmith 选择 `mooddj` →
+**Tracing** → **Local** 查看节点、模型和工具的耗时及错误。多轮对话与审批续跑按会话 ID 归组，
+CLI 按每次启动归组并带 `cli` 标签。
+
+The `HIDE` settings omit the input and output fields from uploaded traces. Tracing
+still uploads metadata, events, and errors. Set `LANGSMITH_TRACING=false` to disable
+uploads entirely.
+
+示例中的 `HIDE` 开关会隐藏上传记录的输入和输出字段，元数据、事件和错误仍会上报。
+设 `LANGSMITH_TRACING=false` 可关闭追踪。
+
+For a key scoped to multiple workspaces, set `LANGSMITH_WORKSPACE_ID`. See the
+[LangSmith agent addressing guide](https://docs.langchain.com/langsmith/log-traces-to-agent).
 
 ---
 
@@ -201,7 +256,7 @@ Update `CLAP_CKPT_PATH`. The file is git-ignored.
 docker compose up -d postgres
 ```
 
-This brings up `pgvector/pgvector:pg16` on host port **5433**. The schema is created
+This brings up `pgvector/pgvector:pg16` on host port **5434**. The schema is created
 automatically by the pipeline's `import` step (or `import_tracks.py --apply-schema`).
 
 🇨🇳 数据库用 Docker 起，schema 由管线的 `import` 步自动建表，无需手动 `psql`。
@@ -291,14 +346,25 @@ npm install
 npm run tauri dev
 ```
 
-The desktop app registers itself as a Spotify Connect device via the Web Playback SDK, so
-music plays in-window. (Browser-only dev: `npm run dev` serves Next.js on :3100, but the
-desktop shell is the verified playback path.)
+The desktop app registers itself as a Spotify Connect device via the Web Playback SDK.
+For local browser development, `npm run dev` serves Next.js on port 3100.
 
 **Windows one-click:** `start.ps1` (or double-click `start.bat`) starts Docker/Postgres,
 the backend, and the frontend in separate windows. Note it points at the conda env path
 `D:\Anaconda3\envs\llm\python.exe` — edit `$CondaPy` in `start.ps1` to match your env.
 🇨🇳 Windows 可用 `start.ps1` 一键起；脚本里 `$CondaPy` 改成你自己的 Python 路径。
+
+### 10.1 iPhone 网页（Tailscale Serve）
+
+1. 在电脑上进入 `src/frontend` 执行 `npm run build`，生成 `out/`。前后端使用同一个地址，构建时让 `NEXT_PUBLIC_API_BASE` 保持未设置。构建后启动或重启 `run.py`。用 `http://127.0.0.1:8000/` 检查电脑能否打开页面。
+2. 在 Tailscale 管理后台启用 MagicDNS 和 HTTPS Certificates。MoodDJ 是单用户实例，页面和 API 共用你的聊天、曲库及 Spotify 授权。共享 tailnet 时，先让管理员用访问规则将电脑的 Serve `443` 限给你允许的设备。电脑上运行以下命令，记下输出的 `https://…ts.net` 地址。[Tailscale Serve 文档](https://tailscale.com/docs/features/tailscale-serve)
+
+   ```powershell
+   & "$env:ProgramFiles\Tailscale\tailscale.exe" serve --bg http://127.0.0.1:8000
+   ```
+
+3. 如果后端已有有效的 Spotify 授权，iPhone 会直接复用它。若要在 iPhone 上首次授权或重新授权，在根目录 `.env` 里设置 `SPOTIFY_WEB_ORIGIN` 为上一步的 HTTPS 地址，并在现有 Spotify 应用的 Redirect URIs 里额外登记该地址加上 `/api/auth/spotify/callback`。保存后重启后端。Spotify 要求回调地址逐字符匹配，并使用 Premium 账号播放。[回调地址规则](https://developer.spotify.com/personal/documentation/web-api/concepts/redirect_uri) · [Web Playback SDK](https://developer.spotify.com/personal/documentation/web-playback-sdk)
+4. 在 iPhone 上打开 Tailscale，然后用 Safari 打开 HTTPS 地址。需要授权时点 **Connect Spotify**，用这套 MoodDJ 的 Spotify 账号登录。回到页面后点 **Play on this device**，再请 DJ 放歌或从 Queue 点歌。Safari 提示 **Resume audio** 时，再点一次以继续播放。[Spotify 移动浏览器播放说明](https://developer.spotify.com/personal/documentation/web-playback-sdk/tutorials/getting-started)
 
 ---
 
@@ -310,7 +376,7 @@ For a packaged/demo backend (GPU passthrough, CLAP in-container):
 docker compose up -d backend
 ```
 
-It connects to Postgres via `host.docker.internal:5433` and mounts `./clap_ckpt` + `./data`
+It connects to Postgres via `host.docker.internal:5434` and mounts `./clap_ckpt` + `./data`
 read-from-host. Needs `nvidia-container-toolkit` for GPU and WSL2 memory ≥ 8 GB. Day-to-day
 development uses local `run.py` instead (the backend service has `restart: "no"`).
 
@@ -320,13 +386,13 @@ development uses local `run.py` instead (the backend service has `restart: "no"`
 
 | Symptom | Fix |
 |---|---|
-| `INVALID_CLIENT: Invalid redirect URI` | Dashboard Redirect URI ≠ `SPOTIFY_REDIRECT_URI`. Make them identical (`http://localhost:8888/callback`). |
+| `INVALID_CLIENT: Invalid redirect URI` | Register the exact redirect URI from `SPOTIFY_REDIRECT_URI` for desktop, or `SPOTIFY_WEB_ORIGIN` plus `/api/auth/spotify/callback` for Tailscale. |
 | OAuth returns **403** | Add your Spotify email under the app's **User Management** (dev-mode allowlist). |
 | You changed scopes and auth is stale | Delete `data/.spotify_token_cache` and re-run the `auth` step to re-consent. |
 | `no_active_device` when playing | Needs Spotify **Premium** + an active device. Open the desktop app (it registers one) or play once on any Spotify client. |
 | `libsndfile` / soundfile import error | `pip install --force-reinstall "soundfile>=0.12.1"`. |
 | numpy errors from laion-clap | Pin `numpy==1.26.4` (not 2.x). |
-| Postgres won't connect | Is the container up (`docker compose up -d postgres`)? Port **5433** free? Do `POSTGRES_*` in `.env` match `docker-compose.yml`? |
+| Postgres won't connect | Is the container up (`docker compose up -d postgres`)? Port **5434** free? Do `POSTGRES_*` in `.env` match `docker-compose.yml`? |
 | Backend crashes on Windows with psycopg `InterfaceError` | Start with `python run.py`, not bare `uvicorn`. |
 | CLAP embeddings very slow | You're on CPU. Install CUDA torch (§5) for GPU, or just let it run — it's one-time and resumable. |
 | ffmpeg / can't decode `.m4a` | `pip install -e ".[ml]"` installs `imageio-ffmpeg` (bundled binary); or install system ffmpeg. |

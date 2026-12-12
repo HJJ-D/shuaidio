@@ -53,6 +53,7 @@ declare global {
       authentication_error: ErrorEvent;
       account_error: ErrorEvent;
       playback_error: ErrorEvent;
+      autoplay_failed: void;
     };
 
     class Player {

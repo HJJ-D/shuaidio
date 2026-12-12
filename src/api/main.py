@@ -27,6 +27,7 @@ if sys.platform == "win32":
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -119,7 +120,7 @@ app = FastAPI(title="MoodDJ API", version="0.4.2", lifespan=lifespan)
 # 前端 Next dev server 用 localhost:3100（3000 落在 Windows winnat 保留端口区间内），Tauri 内嵌时是 tauri://localhost
 _cors_origins = os.environ.get(
     "CORS_ORIGINS",
-    "http://localhost:3100,http://127.0.0.1:3100,tauri://localhost",
+    "http://localhost:3100,http://127.0.0.1:3100,tauri://localhost,http://tauri.localhost",
 ).split(",")
 
 app.add_middleware(
@@ -143,3 +144,8 @@ app.include_router(events_router, prefix="/api")
 app.include_router(auth_router, prefix="/api")
 app.include_router(playback_router, prefix="/api")
 app.include_router(library_router, prefix="/api")
+
+# Tauri 和浏览器共用 Next 的静态导出。放在 API 路由之后，保留流式响应。
+web_dist = ROOT / "src" / "frontend" / "out"
+if (web_dist / "index.html").is_file():
+    app.mount("/", StaticFiles(directory=web_dist, html=True), name="frontend")
