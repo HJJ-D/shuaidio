@@ -7,7 +7,7 @@ export type FooterProps = {
 
 export function Footer({ version, runtime, storage, seal }: FooterProps) {
   return (
-    <div className="mt-2 flex justify-between border-t border-dashed border-rule pt-[10px] text-[9px] tracking-[2.5px] text-ink-faded">
+    <div className="station-footer mt-2 flex justify-between border-t border-dashed border-rule pt-[10px] text-[9px] tracking-[2.5px] text-ink-faded">
       <span>
         {version} · {runtime} · {storage}
       </span>

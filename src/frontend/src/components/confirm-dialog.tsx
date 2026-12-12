@@ -52,7 +52,7 @@ export function ConfirmDialog({
         aria-modal="true"
         aria-labelledby="confirm-dialog-title"
         aria-describedby="confirm-dialog-body"
-        className="w-full max-w-[420px] border border-ink-soft bg-paper shadow-[6px_6px_0_rgba(42,31,21,0.25)]"
+        className="confirm-card w-full max-w-[420px] border border-ink-soft bg-paper shadow-[6px_6px_0_rgba(42,31,21,0.25)]"
       >
         <div
           id="confirm-dialog-title"

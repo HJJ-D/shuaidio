@@ -17,15 +17,15 @@ import {
   type MapPoint,
   type Neighbor,
 } from "@/lib/map-client";
-import { playTrack } from "@/lib/playback-client";
 
 export type MapOverlayProps = {
   nowPlayingId?: string | null;
+  onPlayTrack: (trackId: string) => void;
   /** 深度推荐：在地图上多选种子后触发。传入选中的 track_id 列表。 */
   onDeepDiscover?: (seedTrackIds: string[]) => void;
 };
 
-export function MapOverlay({ nowPlayingId, onDeepDiscover }: MapOverlayProps) {
+export function MapOverlay({ nowPlayingId, onPlayTrack, onDeepDiscover }: MapOverlayProps) {
   const { open, close } = useMapView();
   const [data, setData] = useState<MapData | null>(null);
   const [loading, setLoading] = useState(false);
@@ -70,13 +70,13 @@ export function MapOverlay({ nowPlayingId, onDeepDiscover }: MapOverlayProps) {
       setSelected(p);
       setNeighbors([]);
       setLoadingNbr(true);
-      void playTrack({ trackId: p.track_id, source: "on_demand" });
+      onPlayTrack(p.track_id);
       fetchNeighbors(p.track_id, 8)
         .then(setNeighbors)
         .catch(() => setNeighbors([]))
         .finally(() => setLoadingNbr(false));
     },
-    [seedMode, toggleSeed],
+    [onPlayTrack, seedMode, toggleSeed],
   );
 
   const basketIds = useMemo(() => new Set(basket.keys()), [basket]);
@@ -108,7 +108,7 @@ export function MapOverlay({ nowPlayingId, onDeepDiscover }: MapOverlayProps) {
   // Portal 到 body：逃出 .paper-bg 的 overflow:hidden / isolation 子树，
   // 让 fixed inset-0 真正相对视口铺满整窗。
   return createPortal(
-    <div className="fixed inset-0 z-[100] flex flex-col bg-paper text-ink">
+    <div className="map-overlay fixed inset-0 z-[100] flex flex-col bg-paper text-ink">
       {/* 头部（计数已移到地图内的仪表卡边框，这里只留标题 + 关闭，避免重复） */}
       <header className="flex items-center justify-between border-b border-dashed border-rule px-5 py-3">
         <span className="font-pixel text-[20px] tracking-[2px]">library map</span>
@@ -165,7 +165,7 @@ export function MapOverlay({ nowPlayingId, onDeepDiscover }: MapOverlayProps) {
         </div>
 
         {/* 底部详情栏（横向布局）—— min-h 保证够高，描述换行不截断 */}
-        <aside className="min-h-[140px] shrink-0 border-t border-dashed border-rule px-5 py-4">
+        <aside className="map-details min-h-[140px] shrink-0 border-t border-dashed border-rule px-5 py-4">
           {seedMode ? (
             <div className="flex items-start gap-6">
               <div className="w-[220px] shrink-0">

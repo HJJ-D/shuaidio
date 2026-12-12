@@ -27,7 +27,7 @@ import { useDjChat } from "@/hooks/useDjChat";
 import type { CandidateProvenance } from "@/hooks/useDjChat";
 import { useSpotifyPlayer } from "@/hooks/useSpotifyPlayer";
 import { useAutoContinue } from "@/hooks/useAutoContinue";
-import type { Candidate, PerceptionAxes } from "@/lib/api";
+import { isTauriWindow, type Candidate, type PerceptionAxes } from "@/lib/api";
 import { playTrack, playAll } from "@/lib/playback-client";
 import { fetchIsLiked, likeTrack, unlikeTrack } from "@/lib/library-client";
 
@@ -73,17 +73,24 @@ function AppShell() {
   // 连续播放（电台模式）开关：常驻 + 持久，默认开。见 docs/autocontinue_playback.md。
   const [continuousPlay, setContinuousPlay] = useContinuousPlay();
   // 自动续播产出的当前批次（替换 chat.candidates 接管 Queue 显示；null = 没在续播）。
-  const [autoBatch, setAutoBatch] = useState<{
+  const [latestAutoBatch, setAutoBatch] = useState<{
     candidates: Candidate[];
     source: "library" | "discover";
+    previousChatCandidates: Candidate[];
   } | null>(null);
+  const autoBatch = latestAutoBatch?.previousChatCandidates === chat.candidates
+    ? latestAutoBatch
+    : null;
 
   // 自动续播：放完一批 → 按 recommend_source 续上一批。source 跟随推荐来源档位。
   const auto = useAutoContinue({
     enabled: continuousPlay,
     source: chat.recommendSource,
-    onBatchReady: (candidates) =>
-      setAutoBatch({ candidates, source: chat.recommendSource }),
+    onBatchReady: (candidates) => setAutoBatch({
+      candidates,
+      source: chat.recommendSource,
+      previousChatCandidates: chat.candidates,
+    }),
   });
   // Phase 6.4 Round 1: Spotify Web Playback SDK 接入。负责把 MoodDJ 注册为
   // Spotify Connect device + 提供 Player UI 的实时状态 + 按钮 handler。
@@ -92,7 +99,8 @@ function AppShell() {
     onLastTrack: auto.prefetch,
     onQueueEnd: auto.playNext,
   });
-  const like = useTrackLike(player.trackId);
+  const like = useTrackLike(player.trackId, player.playInstanceId, player.playStartedAt);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
   const isStreaming = chat.status === "streaming";
   const elapsedLabel = useElapsedTime(isStreaming);
 
@@ -108,18 +116,60 @@ function AppShell() {
     if (!player.isActive) return;
     const cands = chat.candidates;
     if (cands.length === 0) return;
-    const sig = cands.map((c) => c.track_id).join(",");
+    const prov = chat.candidateProvenance;
+    const sig = candidateSignature(cands, prov);
     if (sig === autoPlayedSigRef.current) return;
     autoPlayedSigRef.current = sig;
-    const prov = chat.candidateProvenance;
     void playAll({
       trackIds: cands.map((c) => c.track_id),
+      deviceId: player.deviceId ?? undefined,
       source: prov ? PROVENANCE_SOURCE[prov.toolName] : "queue",
       vibeQuery: prov?.vibeQuery ?? null,
+      contextId: prov?.contextId,
     }).catch((e) => {
-      console.error("[auto play-all] 起播失败", e);
+      setPlaybackError(e instanceof Error ? e.message : "Could not start the Spotify queue.");
     });
-  }, [chat.candidates, chat.candidateProvenance, autoBatch, player.isActive]);
+  }, [chat.candidates, chat.candidateProvenance, autoBatch, player.isActive, player.deviceId]);
+
+  async function playOnThisDevice(play: (deviceId?: string) => Promise<unknown>) {
+    setPlaybackError(null);
+    let deviceId: string | undefined;
+    if (!isTauriWindow()) {
+      if (!player.isReady || !player.deviceId) {
+        setPlaybackError("Connect Spotify in the player before choosing a track.");
+        return;
+      }
+      if (!player.isActive && chat.candidates.length > 0) {
+        autoPlayedSigRef.current = candidateSignature(chat.candidates, chat.candidateProvenance);
+      }
+      if (!(await player.activateHere())) return;
+      deviceId = player.deviceId;
+    }
+    try {
+      await play(deviceId);
+    } catch (error) {
+      setPlaybackError(error instanceof Error ? error.message : "Spotify could not start playback.");
+    }
+  }
+
+  const playerAction = player.authorizationUrl ? (
+    <a className="player-action" href={player.authorizationUrl}>Connect Spotify</a>
+  ) : player.isReady && (!player.isActive || player.needsGesture) ? (
+    <button type="button" className="player-action" disabled={player.isActivating} onClick={() => {
+      setPlaybackError(null);
+      void player.activateHere();
+    }}>
+      {player.isActivating ? "Connecting…" : player.needsGesture ? "Resume audio" : "Play on this device"}
+    </button>
+  ) : !player.isReady && player.lastError && !player.authorizationRequired ? (
+    <button type="button" className="player-action" onClick={player.retry}>Retry Spotify</button>
+  ) : undefined;
+  const playerStatus = player.lastError ?? playbackError ?? (
+    player.authorizationRequired && !player.authorizationUrl
+      ? "Authorize Spotify on the host, then reload this page."
+      : player.isActive && !player.trackId ? "Ask DJ for a track or pick one from the queue."
+        : undefined
+  );
 
   const consoleSpeech = deriveConsoleSpeech(chat);
   const consoleStatus: "idle" | "thinking" | "active" = isStreaming
@@ -173,11 +223,7 @@ function AppShell() {
           onToggle={player.togglePlay}
           onNext={player.nextTrack}
           onLike={like.toggle}
-          onSendDj={(text) => {
-            // 与 Console.onSubmit 一致：清续播批次，让本轮候选接管 Queue。
-            setAutoBatch(null);
-            void chat.sendMessage(text);
-          }}
+          onSendDj={(text) => void chat.sendMessage(text, activeCandidates)}
           onExpand={mini.exit}
         />
       </main>
@@ -192,7 +238,7 @@ function AppShell() {
       <div className="main">
         <AgentTraceStrip steps={chat.agentTrace} elapsed={elapsedLabel} />
 
-        <div className="relative grid grid-cols-[1.4fr_1fr] border border-rule bg-[rgba(42,31,21,0.04)]">
+        <div className="radio-panel relative grid grid-cols-[1.4fr_1fr] border border-rule bg-[rgba(42,31,21,0.04)]">
           <ClockPanel
             time={clock.time}
             date={clock.date}
@@ -206,46 +252,44 @@ function AppShell() {
           />
           <DashedDivider
             orientation="vertical"
-            className="pointer-events-none absolute top-0 bottom-0 left-[58%]"
+            className="radio-divider pointer-events-none absolute top-0 bottom-0 left-[58%]"
           />
         </div>
 
         <Player
-          trackTitle={player.trackName || (player.isReady ? "—" : "Waiting for SDK…")}
-          artist={player.artistName || (player.isReady ? "no track" : "")}
+          trackTitle={player.trackName || "Spotify"}
+          artist={player.artistName || (!player.isReady && !player.lastError && !player.authorizationRequired ? "Connecting…" : "")}
           album={player.album || undefined}
           coverArt={player.coverArtUrl || undefined}
           currentTime={Math.floor(player.positionMs / 1000)}
           duration={Math.floor(player.durationMs / 1000)}
           isPlaying={!player.paused}
           isLiked={like.isLiked}
-          onPrevious={player.previousTrack}
-          onPlayPause={player.togglePlay}
-          onNext={player.nextTrack}
-          onLike={like.toggle}
+          status={playerStatus}
+          action={playerAction}
+          onPrevious={player.isActive && player.trackId ? player.previousTrack : undefined}
+          onPlayPause={player.isActive && player.trackId ? player.togglePlay : undefined}
+          onNext={player.isActive && player.trackId ? player.nextTrack : undefined}
+          onLike={player.trackId ? like.toggle : undefined}
         />
 
         <ConversationHistory messages={chat.messages} />
 
         <Console
           threadHandle={threadHandle}
-          stack={["Gemini", "LangGraph", "CLAP-music"]}
+          stack={["GPT-5.4-mini", "LangGraph", "CLAP-music"]}
           speech={consoleSpeech}
           reasoning={FAKE_REASONING}
           status={consoleStatus}
           disabled={isStreaming}
-          onSubmit={(text) => {
-            // 用户主动发消息 → 让位：清掉续播批次，让本轮聊天产出的候选重新接管 Queue。
-            setAutoBatch(null);
-            void chat.sendMessage(text);
-          }}
+          onSubmit={(text) => void chat.sendMessage(text, activeCandidates)}
           onDeepDiscover={(vibe) => {
             // 深度推荐（杀手锏）：输入框内容当 vibe（可空→随机）。同样清续播批次让位。
             setAutoBatch(null);
             void chat.deepDiscover({ vibe: vibe || undefined });
           }}
           actions={
-            <div className="flex shrink-0 items-stretch gap-1.5">
+            <div className="dj-modes flex shrink-0 items-stretch gap-1.5">
               <RecommendSourceToggle
                 value={chat.recommendSource}
                 onChange={chat.setRecommendSource}
@@ -277,32 +321,32 @@ function AppShell() {
             // 把候选来源传给后端用于 play_history 归因。autoBatch 在播时归因到续播来源；
             // 否则用 useDjChat 的 candidateProvenance（DEMO_QUEUE 时退化为 'queue'）。
             const prov = chat.candidateProvenance;
-            void playTrack({
+            void playOnThisDevice((deviceId) => playTrack({
               trackId: t.id,
+              deviceId,
               source: autoBatch
                 ? AUTO_PROVENANCE[autoBatch.source]
                 : prov
                   ? PROVENANCE_SOURCE[prov.toolName]
                   : "queue",
               vibeQuery: autoBatch ? "auto-continue" : prov?.vibeQuery ?? null,
-            }).catch((e) => {
-              console.error("[Queue.onTrackClick] play 失败", e);
-            });
+              contextId: autoBatch ? undefined : prov?.contextId,
+            }));
           }}
           onPlayAll={() => {
             // 整条 queue 排上播放。归因沿用当前候选来源（同 onTrackClick）。
             const prov = chat.candidateProvenance;
-            void playAll({
+            void playOnThisDevice((deviceId) => playAll({
               trackIds: queueTracks.map((t) => t.id),
+              deviceId,
               source: autoBatch
                 ? AUTO_PROVENANCE[autoBatch.source]
                 : prov
                   ? PROVENANCE_SOURCE[prov.toolName]
                   : "queue",
               vibeQuery: autoBatch ? "auto-continue" : prov?.vibeQuery ?? null,
-            }).catch((e) => {
-              console.error("[Queue.onPlayAll] play all 失败", e);
-            });
+              contextId: autoBatch ? undefined : prov?.contextId,
+            }));
           }}
         />
         <TickerTape events={chat.ticker} isLive={isStreaming} />
@@ -322,6 +366,7 @@ function AppShell() {
           onDeepDiscover：地图"选种子"篮子 → 深度推荐曲库外相似歌。 */}
       <MapOverlay
         nowPlayingId={player.trackId}
+        onPlayTrack={(trackId) => void playOnThisDevice((deviceId) => playTrack({ trackId, deviceId, source: "on_demand" }))}
         onDeepDiscover={(seedTrackIds) => {
           setAutoBatch(null);
           void chat.deepDiscover({ seedTrackIds });
@@ -331,6 +376,10 @@ function AppShell() {
       </PaperBackground>
     </main>
   );
+}
+
+function candidateSignature(candidates: Candidate[], provenance: CandidateProvenance | null) {
+  return `${provenance?.contextId ?? ""}:${candidates.map((candidate) => candidate.track_id).join(",")}`;
 }
 
 // 自动续播来源 → play_history.source。库内随机 = liked_songs，画像推荐 = recommendation。
@@ -405,22 +454,24 @@ function deriveVibeLabel(v: PerceptionAxes): string {
 
 // Phase 5: 当前在播 track 的 ❤️ 状态。trackId 变化时拉一次 is-liked；
 // 点击时乐观更新 + 失败回滚。后端 5 分钟缓存，多次切回同一首不会重复打 Spotify。
-function useTrackLike(trackId: string | null): {
+function useTrackLike(
+  trackId: string | null,
+  playInstanceId: string | null,
+  playStartedAt: string | null,
+): {
   isLiked: boolean;
   toggle: () => void;
 } {
-  const [isLiked, setIsLiked] = useState(false);
+  const [likeState, setLikeState] = useState<{ trackId: string; liked: boolean } | null>(null);
+  const isLiked = likeState?.trackId === trackId && likeState?.liked === true;
   const inFlightRef = useRef(false);
 
   useEffect(() => {
-    if (!trackId) {
-      setIsLiked(false);
-      return;
-    }
+    if (!trackId) return;
     let cancelled = false;
     fetchIsLiked([trackId])
       .then((map) => {
-        if (!cancelled) setIsLiked(!!map[trackId]);
+        if (!cancelled) setLikeState({ trackId, liked: !!map[trackId] });
       })
       .catch((e) => {
         console.warn("[useTrackLike] fetchIsLiked 失败", e);
@@ -434,13 +485,14 @@ function useTrackLike(trackId: string | null): {
     if (!trackId || inFlightRef.current) return;
     const prev = isLiked;
     const next = !prev;
-    setIsLiked(next);
+    setLikeState({ trackId, liked: next });
     inFlightRef.current = true;
-    const promise = next ? likeTrack(trackId) : unlikeTrack(trackId);
+    const playback = { instanceId: playInstanceId, startedAt: playStartedAt };
+    const promise = next ? likeTrack(trackId, playback) : unlikeTrack(trackId, playback);
     promise
       .catch((e) => {
         console.error("[useTrackLike] toggle 失败", e);
-        setIsLiked(prev);
+        setLikeState((current) => current?.trackId === trackId ? { trackId, liked: prev } : current);
       })
       .finally(() => {
         inFlightRef.current = false;
@@ -552,4 +604,3 @@ function deriveConsoleSpeech(chat: ReturnType<typeof useDjChat>): string {
   if (lastAssistant) return lastAssistant.content;
   return "Hey. Tell me what you're feeling tonight.";
 }
-

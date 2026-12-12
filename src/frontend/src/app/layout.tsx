@@ -1,7 +1,8 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { VT323, Special_Elite, JetBrains_Mono } from "next/font/google";
 import Script from "next/script";
 import "./globals.css";
+import "./mobile.css";
 
 const vt323 = VT323({
   variable: "--font-vt323",
@@ -27,6 +28,11 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: "MoodDJ",
   description: "Your personal AI DJ",
+};
+
+export const viewport: Viewport = {
+  viewportFit: "cover",
+  themeColor: "#d9c9a8",
 };
 
 export default function RootLayout({

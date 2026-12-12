@@ -18,8 +18,8 @@ export function PerceptionGauges({
   confidence,
 }: PerceptionGaugesProps) {
   return (
-    <div className="flex flex-col gap-2.5 px-[22px] pt-[18px] pb-4">
-      <div className="mb-1 flex items-center gap-2 font-mono text-[10px] tracking-[3.5px] text-ember-dim">
+    <div className="radio-perception flex flex-col gap-2.5 px-[22px] pt-[18px] pb-4">
+      <div className="perception-title mb-1 flex items-center gap-2 font-mono text-[10px] tracking-[3.5px] text-ember-dim">
         <span>PERCEPTION · CLAP-DERIVED</span>
         <DashedDivider className="flex-1" />
       </div>
@@ -28,7 +28,7 @@ export function PerceptionGauges({
         <GaugeRow key={g.name} {...g} />
       ))}
 
-      <div className="mt-1 grid grid-cols-[1fr_auto] items-center gap-3 border-t border-dashed border-rule px-3 py-2.5">
+      <div className="perception-vibe mt-1 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-t border-dashed border-rule px-3 py-2.5">
         <div>
           <div className="mb-0.5 font-mono text-[9px] tracking-[3px] text-ink-faded">
             CURRENT VIBE
@@ -52,7 +52,7 @@ export function PerceptionGauges({
 
 function GaugeRow({ name, valueLabel, fillPercent }: Gauge) {
   return (
-    <div className="grid grid-cols-[70px_1fr_50px] items-center gap-2.5 text-[10px] tracking-[2px]">
+    <div className="gauge-row grid grid-cols-[70px_1fr_50px] items-center gap-2.5 text-[10px] tracking-[2px]">
       <span className="font-mono text-ink-faded">{name}</span>
       <div className="gauge-track">
         <div className="gauge-fill" style={{ width: `${fillPercent}%` }} />

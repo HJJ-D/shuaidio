@@ -7,10 +7,12 @@ import { API_BASE, type Candidate } from "./api";
 
 export type PlayTrackOpts = {
   trackId: string;
+  deviceId?: string;
   /** 'recommendation' | 'liked_songs' | 'on_demand' | 'queue' | 'unknown' */
   source?: "recommendation" | "liked_songs" | "on_demand" | "queue" | "unknown";
   /** 关联引出该曲的 query，写到 play_history.vibe_query。 */
   vibeQuery?: string | null;
+  contextId?: string;
 };
 
 export async function playTrack(opts: PlayTrackOpts): Promise<void> {
@@ -19,8 +21,10 @@ export async function playTrack(opts: PlayTrackOpts): Promise<void> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       track_id: opts.trackId,
+      device_id: opts.deviceId,
       source: opts.source ?? "queue",
       vibe_query: opts.vibeQuery ?? null,
+      context_id: opts.contextId,
     }),
   });
   await throwIfNotOk(r);
@@ -28,8 +32,10 @@ export async function playTrack(opts: PlayTrackOpts): Promise<void> {
 
 export type PlayAllOpts = {
   trackIds: string[];
+  deviceId?: string;
   source?: PlayTrackOpts["source"];
   vibeQuery?: string | null;
+  contextId?: string;
 };
 
 // 整条 queue 一次排上：第一首起播，其余进 Spotify 原生队列，⏭ 逐首推进。
@@ -39,8 +45,10 @@ export async function playAll(opts: PlayAllOpts): Promise<void> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       track_ids: opts.trackIds,
+      device_id: opts.deviceId,
       source: opts.source ?? "queue",
       vibe_query: opts.vibeQuery ?? null,
+      context_id: opts.contextId,
     }),
   });
   await throwIfNotOk(r);

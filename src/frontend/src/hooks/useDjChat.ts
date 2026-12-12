@@ -4,8 +4,10 @@ import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 
 import {
   type Candidate,
+  type CandidateTool,
   type PerceptionAxes,
   type SseEvent,
+  type VisibleTrack,
 } from "@/lib/api";
 import { fetchPerceptionForQuery } from "@/lib/perception-client";
 import {
@@ -47,15 +49,9 @@ export type ChatStatus = "idle" | "streaming" | "error";
 // 当前生效的 candidates 来自哪条 query — 用于把 vibe_query 写到 play_history.source
 // 当用户点 Queue 触发 /api/playback/play 时把这个传给后端。
 export type CandidateProvenance = {
-  toolName:
-    | "search_by_vibe"
-    | "discover_by_vibe"
-    | "deep_discover"
-    | "pick_random_from_library"
-    | "recommend_like"
-    | "recommend_for_me"
-    | "list_by_artist";
-  vibeQuery: string; // 英文 query / 中文 reference|vibe 拼接 / 艺人名 / 用户当下 vibe
+  toolName: CandidateTool;
+  vibeQuery: string | null;
+  contextId?: string;
 };
 
 // 深度推荐（deep_discover）的分阶段进度。耗时较长，给用户实时反馈。
@@ -205,74 +201,7 @@ function reducer(state: DjChatState, action: Action): DjChatState {
             type: "tool_call",
             message: `**▸ tool** ${ev.data.name}(${args})`,
           };
-          // 顺手 capture 一下，给 Queue 点击播放时往 play_history 里写 vibe_query
-          const next = prependTicker(state, entry);
-          if (ev.data.name === "search_by_vibe") {
-            const q = (ev.data.args as { query?: string }).query;
-            if (q) {
-              return {
-                ...next,
-                candidateProvenance: { toolName: "search_by_vibe", vibeQuery: q },
-              };
-            }
-          } else if (ev.data.name === "discover_by_vibe") {
-            const v = (ev.data.args as { vibe?: string }).vibe;
-            if (v) {
-              return {
-                ...next,
-                candidateProvenance: { toolName: "discover_by_vibe", vibeQuery: v },
-              };
-            }
-          } else if (ev.data.name === "deep_discover") {
-            const a = ev.data.args as { vibe?: string; seed_track_ids?: string[] };
-            const q =
-              a.vibe ||
-              (a.seed_track_ids && a.seed_track_ids.length > 0
-                ? `${a.seed_track_ids.length} 首种子`
-                : "deep");
-            return {
-              ...next,
-              candidateProvenance: { toolName: "deep_discover", vibeQuery: q },
-            };
-          } else if (ev.data.name === "pick_random_from_library") {
-            return {
-              ...next,
-              candidateProvenance: {
-                toolName: "pick_random_from_library",
-                vibeQuery: "random",
-              },
-            };
-          } else if (ev.data.name === "recommend_like") {
-            const a = ev.data.args as { reference?: string; vibe?: string };
-            const parts = [a.reference, a.vibe].filter((x): x is string => !!x);
-            if (parts.length > 0) {
-              return {
-                ...next,
-                candidateProvenance: {
-                  toolName: "recommend_like",
-                  vibeQuery: parts.join(" | "),
-                },
-              };
-            }
-          } else if (ev.data.name === "list_by_artist") {
-            const artist = (ev.data.args as { artist?: string }).artist;
-            if (artist) {
-              return {
-                ...next,
-                candidateProvenance: { toolName: "list_by_artist", vibeQuery: artist },
-              };
-            }
-          } else if (ev.data.name === "recommend_for_me") {
-            const v = (ev.data.args as { vibe?: string }).vibe;
-            return {
-              ...next,
-              candidateProvenance: {
-                toolName: "recommend_for_me",
-                vibeQuery: v || "for-me",
-              },
-            };
-          }
-          return next;
+          return prependTicker(state, entry);
         }
 
         case "tool_result": {
@@ -283,23 +212,20 @@ function reducer(state: DjChatState, action: Action): DjChatState {
             type: "tool_result",
             message: `**◂ result** ${ev.data.name} → **${candidates.length}** candidates`,
           };
-          // 只有"产生候选"的工具才覆盖 candidates 列表。其他工具（如 play_song /
-          // dislike_recommendation）返回空 candidates，但我们不能因此清掉 Queue。
-          const PRODUCES_CANDIDATES = new Set([
-            "search_by_vibe",
-            "discover_by_vibe",
-            "deep_discover",
-            "pick_random_from_library",
-            "recommend_like",
-            "recommend_for_me",
-            "list_by_artist",
-          ]);
-          const next = prependTicker(state, entry);
-          if (!PRODUCES_CANDIDATES.has(ev.data.name)) {
-            return next;
-          }
-          // 候选到了 → 深度推荐进度收尾清空（responder 接力讲歌）
-          return { ...next, candidates, deepProgress: null };
+          return prependTicker(state, entry);
+        }
+
+        case "queue": {
+          return {
+            ...state,
+            candidates: ev.data.candidates,
+            candidateProvenance: {
+              toolName: ev.data.tool,
+              vibeQuery: ev.data.vibe_query,
+              contextId: ev.data.context_id,
+            },
+            deepProgress: null,
+          };
         }
 
         case "deep_progress": {
@@ -413,7 +339,7 @@ function prependTicker(state: DjChatState, entry: TickerLogEntry): DjChatState {
 export type UseDjChatReturn = DjChatState & {
   recommendSource: RecommendSource;
   setRecommendSource: (mode: RecommendSource) => void;
-  sendMessage: (text: string) => Promise<void>;
+  sendMessage: (text: string, visibleQueue?: VisibleTrack[]) => Promise<void>;
   // 深度推荐（杀手锏）：按钮带 vibe / 地图种子篮子带 seedTrackIds。强制调 deep_discover。
   deepDiscover: (opts: { vibe?: string; seedTrackIds?: string[] }) => Promise<void>;
   resume: (approved: boolean, reason?: string) => Promise<void>;
@@ -456,7 +382,7 @@ export function useDjChat(): UseDjChatReturn {
   }, []);
 
   const sendMessage = useCallback(
-    async (text: string) => {
+    async (text: string, visibleQueue?: VisibleTrack[]) => {
       const trimmed = text.trim();
       if (!trimmed) return;
 
@@ -490,6 +416,7 @@ export function useDjChat(): UseDjChatReturn {
           message: trimmed,
           threadId: threadIdSnap ?? undefined,
           recommendSource: recommendSourceRef.current,
+          visibleQueue,
           signal: ac.signal,
         })) {
           dispatch({

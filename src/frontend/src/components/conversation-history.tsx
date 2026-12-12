@@ -34,7 +34,7 @@ export function ConversationHistory({
   const count = messages.length;
 
   return (
-    <div className="border border-rule bg-[rgba(42,31,21,0.04)]">
+    <div className="conversation-log border border-rule bg-[rgba(42,31,21,0.04)]">
       <div className="flex items-center justify-between border-b border-dashed border-rule px-3.5 py-2 font-mono text-[10px] tracking-[2.5px] text-ember-dim">
         <span>▤ TRANSMISSION LOG</span>
         <span className="text-ink-faded">
@@ -43,7 +43,7 @@ export function ConversationHistory({
       </div>
 
       {count === 0 ? (
-        <div className="px-4 py-6 text-center font-typewriter text-[13px] tracking-[1px] text-ink-faded">
+        <div className="conversation-empty px-4 py-6 text-center font-typewriter text-[13px] tracking-[1px] text-ink-faded">
           no transmissions yet · start talking to DJ
         </div>
       ) : (
@@ -69,14 +69,14 @@ function MessageRow({ message }: { message: ConversationMessage }) {
   const markerCls = isUser ? "text-ink-faded" : "text-ember-dim";
 
   return (
-    <div className="grid grid-cols-[64px_28px_1fr] items-start gap-2.5 font-typewriter text-[13px] leading-[1.45]">
+    <div className="conversation-row grid grid-cols-[64px_28px_minmax(0,1fr)] items-start gap-2.5 font-typewriter text-[13px] leading-[1.45]">
       <span className="font-mono text-[10px] tracking-[1.5px] text-ink-faded">
         {time}
       </span>
       <span className={`font-mono text-[10px] tracking-[2px] ${markerCls}`}>
         {marker} ▸
       </span>
-      <span className={isUser ? "text-ink-soft" : "text-ink"}>
+      <span className={isUser ? "conversation-message text-ink-soft" : "conversation-message text-ink"}>
         {message.content}
       </span>
     </div>

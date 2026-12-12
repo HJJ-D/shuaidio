@@ -7,6 +7,8 @@ export type PlayEventBody = {
   trackId: string;
   startedAt: Date;
   playedMs: number;
+  playInstanceId?: string;
+  endReason?: "skip" | "ended" | "track_changed" | "closed";
   durationMs?: number | null;
   /** 通常前端不传，让后端从 _now_playing meta 解析 */
   source?: "recommendation" | "liked_songs" | "queue" | "unknown" | null;
@@ -18,6 +20,8 @@ export async function postPlayEvent(body: PlayEventBody): Promise<void> {
     track_id: body.trackId,
     started_at: body.startedAt.toISOString(),
     played_ms: Math.max(0, Math.round(body.playedMs)),
+    play_instance_id: body.playInstanceId,
+    end_reason: body.endReason,
   };
   if (body.durationMs != null) payload.duration_ms = body.durationMs;
   if (body.source != null) payload.source = body.source;

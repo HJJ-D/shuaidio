@@ -5,7 +5,7 @@
 // 职责：
 //   1. 等 window.onSpotifyWebPlaybackSDKReady → 构造 Spotify.Player
 //   2. token 由 getOAuthToken 回调拉 /api/auth/spotify-token（后端 spotipy 管刷新）
-//   3. ready 后自动 transfer playback 到 MoodDJ 这个 device
+//   3. Tauri ready 后自动 transfer；浏览器在用户点按后选中播放设备
 //   4. 订阅 player_state_changed，把 SDK state 映射到 React state
 //   5. 暴露 togglePlay / nextTrack / previousTrack / seek 给 UI 直接调
 //   6. **Round 2**：检测 trackId 切换 / 自然结束 → POST /api/events/play
@@ -13,7 +13,7 @@
 
 import { useEffect, useRef, useState } from "react";
 
-import { API_BASE } from "@/lib/api";
+import { API_BASE, isTauriWindow } from "@/lib/api";
 import { postPlayEvent } from "@/lib/events-client";
 
 const SDK_DEVICE_NAME = "MoodDJ";
@@ -29,12 +29,18 @@ export type SpotifyPlaybackState = {
   positionMs: number;
   durationMs: number;
   trackId: string | null;
+  playInstanceId: string | null;
+  playStartedAt: string | null;
   trackName: string;
   artistName: string;
   album: string;
   coverArtUrl: string | null;
   // 上一次 error（比如 premium_required / device 离线），UI 可用来 toast
   lastError: string | null;
+  authorizationRequired: boolean;
+  authorizationUrl: string | null;
+  needsGesture: boolean;
+  isActivating: boolean;
 };
 
 const EMPTY_STATE: SpotifyPlaybackState = {
@@ -45,11 +51,17 @@ const EMPTY_STATE: SpotifyPlaybackState = {
   positionMs: 0,
   durationMs: 0,
   trackId: null,
+  playInstanceId: null,
+  playStartedAt: null,
   trackName: "",
   artistName: "",
   album: "",
   coverArtUrl: null,
   lastError: null,
+  authorizationRequired: false,
+  authorizationUrl: null,
+  needsGesture: false,
+  isActivating: false,
 };
 
 export type SpotifyPlayerControls = {
@@ -57,6 +69,8 @@ export type SpotifyPlayerControls = {
   nextTrack: () => void;
   previousTrack: () => void;
   seek: (ms: number) => void;
+  activateHere: () => Promise<boolean>;
+  retry: () => void;
 };
 
 // 自动续播（电台模式）回调。两个时机都用 Spotify 队列是否还有下一首
@@ -72,6 +86,8 @@ export type AutoContinueCallbacks = {
 // 用 ref 而非 state — 不需要触发 React 重渲染，仅用于 finalize 时算 played_ms。
 type PlaybackTrace = {
   trackId: string;
+  playInstanceId: string;
+  skipRequestedAt?: number;
   durationMs: number;
   startedAt: Date;         // 第一次看到这首歌的时间（本地）
   peakPosition: number;    // 本首歌观测到的最远播放位置 (ms)，只增不减
@@ -99,7 +115,9 @@ export function useSpotifyPlayer(
   auto: AutoContinueCallbacks = {},
 ): SpotifyPlaybackState & SpotifyPlayerControls {
   const [state, setState] = useState<SpotifyPlaybackState>(EMPTY_STATE);
+  const [connection, setConnection] = useState(0);
   const playerRef = useRef<Spotify.Player | null>(null);
+  const activationRef = useRef<Promise<boolean> | null>(null);
   // 当前 track 的播放轨迹 — finalize 时读 peakPosition / durationMs / startedAt
   const traceRef = useRef<PlaybackTrace | null>(null);
 
@@ -139,19 +157,50 @@ export function useSpotifyPlayer(
   // 主初始化：等 SDK ready → new Spotify.Player → connect → 监听事件
   useEffect(() => {
     let disposed = false;
+    const desktop = isTauriWindow();
+    const controller = new AbortController();
+
+    if (!desktop && !window.isSecureContext) {
+      const id = window.setTimeout(() => {
+        setState((s) => ({ ...s, lastError: "Open the Tailscale HTTPS address to use Spotify playback." }));
+      }, 0);
+      return () => clearTimeout(id);
+    }
+
+    const timeout = window.setTimeout(() => {
+      setState((s) => s.isReady || s.lastError || s.authorizationRequired
+        ? s
+        : { ...s, lastError: "Spotify player did not connect. Check your network and retry." });
+    }, 15000);
+
+    const reportTokenError = (error: unknown) => {
+      if (disposed) return;
+      if (error instanceof SpotifyAuthorizationRequired) {
+        setState((s) => ({
+          ...s,
+          isReady: false,
+          isActive: false,
+          paused: true,
+          authorizationRequired: true,
+          authorizationUrl: error.connectUrl,
+          lastError: new URLSearchParams(window.location.search).get("spotify") === "failed"
+            ? "Spotify authorization failed. Check the registered callback URL and try again."
+            : null,
+        }));
+      } else {
+        setState((s) => ({ ...s, lastError: "Could not reach Spotify authorization. Check the server and retry." }));
+      }
+    };
 
     const init = () => {
-      if (disposed || !window.Spotify) return;
+      if (disposed || playerRef.current || !window.Spotify) return;
 
       const player = new window.Spotify.Player({
-        name: SDK_DEVICE_NAME,
+        name: desktop ? SDK_DEVICE_NAME : "MoodDJ Web",
         getOAuthToken: (cb) => {
-          fetchToken()
-            .then((tok) => cb(tok))
-            .catch((e) => {
-              console.error("[SpotifyPlayer] 取 token 失败", e);
-              setState((s) => ({ ...s, lastError: String(e) }));
-            });
+          fetchToken(controller.signal)
+            .then((token) => { if (!disposed) cb(token); })
+            .catch(reportTokenError);
         },
         volume: 0.7,
       });
@@ -159,26 +208,38 @@ export function useSpotifyPlayer(
       // ---- listeners ----
       player.addListener("ready", async ({ device_id }) => {
         if (disposed) return;
+        clearTimeout(timeout);
         setState((s) => ({ ...s, isReady: true, deviceId: device_id, lastError: null }));
-        // 自动 transfer：把当前播放转到 MoodDJ window（带 404 退避重试）。
-        // 成功后置 isActive=true，自动起播才放行。
+        if (!desktop) return;
+        // Browser sessions wait for a tap before selecting their Connect device.
         try {
-          await transferPlayback(device_id);
-          if (!disposed) setState((s) => ({ ...s, isActive: true }));
-        } catch (e) {
-          console.warn("[SpotifyPlayer] auto-transfer 失败（用户可手动切）", e);
+          await transferPlayback(device_id, controller.signal);
+          if (!disposed) setState((s) => s.deviceId === device_id && s.isReady ? { ...s, isActive: true } : s);
+        } catch {
+          if (!disposed) setState((s) => ({ ...s, lastError: "Could not select the Spotify player. Try again." }));
         }
       });
 
       player.addListener("not_ready", ({ device_id }) => {
         if (disposed) return;
         setState((s) =>
-          s.deviceId === device_id ? { ...s, isReady: false, isActive: false } : s,
+          s.deviceId === device_id ? {
+            ...EMPTY_STATE,
+            lastError: "Spotify player went offline. Reconnect to continue.",
+          } : s,
         );
       });
 
+      player.addListener("autoplay_failed", () => {
+        if (!disposed) setState((s) => ({ ...s, needsGesture: true }));
+      });
+
       player.addListener("player_state_changed", (st) => {
-        if (disposed || !st) return;
+        if (disposed) return;
+        if (!st) {
+          setState((s) => s.trackId ? { ...EMPTY_STATE, isReady: s.isReady, deviceId: s.deviceId } : s);
+          return;
+        }
         const cur = st.track_window.current_track;
         const newTrackId = cur?.id ?? null;
         const newDuration = st.duration || cur?.duration_ms || 0;
@@ -190,7 +251,7 @@ export function useSpotifyPlayer(
         // ---- Round 2 写库逻辑 ----
         const trace = traceRef.current;
         if (trace) {
-          if (newTrackId && newTrackId !== trace.trackId) {
+          if (newTrackId && (newTrackId !== trace.trackId || (trace.finalized && !st.paused))) {
             // A. trackId 变化 → finalize 上一首（用 peakPosition，不受末尾归零影响）
             if (!trace.finalized) {
               void postPlayEvent({
@@ -198,11 +259,16 @@ export function useSpotifyPlayer(
                 startedAt: trace.startedAt,
                 playedMs: playedMsForFinalize(trace),
                 durationMs: trace.durationMs > 0 ? trace.durationMs : null,
+                playInstanceId: trace.playInstanceId,
+                endReason: trace.skipRequestedAt && Date.now() - trace.skipRequestedAt < 5000
+                  ? "skip"
+                  : "track_changed",
               });
             }
             // 重置 trace 为新歌
             traceRef.current = {
               trackId: newTrackId,
+              playInstanceId: crypto.randomUUID(),
               durationMs: newDuration,
               startedAt: new Date(),
               peakPosition: st.position,
@@ -225,6 +291,8 @@ export function useSpotifyPlayer(
                 startedAt: trace.startedAt,
                 playedMs: playedMsForFinalize(trace),
                 durationMs: trace.durationMs,
+                playInstanceId: trace.playInstanceId,
+                endReason: "ended",
               });
               trace.finalized = true;
             }
@@ -234,6 +302,7 @@ export function useSpotifyPlayer(
           // 第一次出现 — 没有 trace，初始化即可
           traceRef.current = {
             trackId: newTrackId,
+            playInstanceId: crypto.randomUUID(),
             durationMs: newDuration,
             startedAt: new Date(),
             peakPosition: st.position,
@@ -258,13 +327,17 @@ export function useSpotifyPlayer(
           onQueueEndRef.current?.();
         }
 
-        // ---- UI state（保持现状）----
+        const playback = newTrackId ? traceRef.current : null;
+        // ---- UI state ----
         setState((s) => ({
           ...s,
+          isActive: true,
           paused: st.paused,
           positionMs: st.position,
           durationMs: newDuration,
           trackId: newTrackId,
+          playInstanceId: playback?.playInstanceId ?? null,
+          playStartedAt: playback?.startedAt.toISOString() ?? null,
           trackName: cur?.name ?? "",
           artistName: cur?.artists?.map((a) => a.name).join(", ") ?? "",
           album: cur?.album?.name ?? "",
@@ -283,22 +356,34 @@ export function useSpotifyPlayer(
       ).forEach((kind) => {
         player.addListener(kind, ({ message }) => {
           console.error(`[SpotifyPlayer:${kind}]`, message);
-          if (!disposed) setState((s) => ({ ...s, lastError: `${kind}: ${message}` }));
+          if (!disposed) setState((s) => ({
+            ...s,
+            lastError: s.authorizationRequired ? s.lastError : message,
+          }));
         });
       });
 
-      void player.connect();
       playerRef.current = player;
+      void player.connect().catch(() => {
+        if (!disposed) setState((s) => s.authorizationRequired
+          ? s
+          : { ...s, lastError: s.lastError ?? "Spotify connection failed." });
+      });
     };
 
     if (window.Spotify) {
       init();
     } else {
-      window.onSpotifyWebPlaybackSDKReady = () => init();
+      window.onSpotifyWebPlaybackSDKReady = init;
     }
 
     return () => {
       disposed = true;
+      controller.abort();
+      clearTimeout(timeout);
+      if (window.onSpotifyWebPlaybackSDKReady === init) {
+        delete window.onSpotifyWebPlaybackSDKReady;
+      }
       // 关闭 / hot-reload 前 finalize 当前在播的歌（用 beacon 即使页面正在卸载也能发出）
       const trace = traceRef.current;
       if (trace && !trace.finalized) {
@@ -308,6 +393,8 @@ export function useSpotifyPlayer(
             started_at: trace.startedAt.toISOString(),
             played_ms: playedMsForFinalize(trace),
             duration_ms: trace.durationMs > 0 ? trace.durationMs : null,
+            play_instance_id: trace.playInstanceId,
+            end_reason: "closed",
           });
           // sendBeacon 不阻塞 unload，failover fetch keepalive
           const blob = new Blob([payload], { type: "application/json" });
@@ -330,15 +417,67 @@ export function useSpotifyPlayer(
         playerRef.current = null;
       }
     };
-  }, []);
+  }, [connection]);
+
+  const activateHere = async (): Promise<boolean> => {
+    const player = playerRef.current;
+    const { deviceId, isReady, isActive, needsGesture } = state;
+    if (!player || !deviceId || !isReady) return false;
+    if (activationRef.current) return activationRef.current;
+    if (isActive && !needsGesture) return true;
+
+    // Safari requires activateElement to run on the original click stack.
+    setState((s) => ({ ...s, isActivating: true, needsGesture: false, lastError: null }));
+    const pending = (async () => {
+      try {
+        await player.activateElement();
+        if (playerRef.current !== player) return false;
+        if (!isActive) await transferPlayback(deviceId);
+        else if (needsGesture) await player.resume();
+        if (playerRef.current !== player) return false;
+        setState((s) => s.deviceId === deviceId && s.isReady ? { ...s, isActive: true } : s);
+        return true;
+      } catch {
+        if (playerRef.current === player) setState((s) => ({
+          ...s,
+          needsGesture,
+          lastError: "Could not start Spotify on this device. Tap to retry.",
+        }));
+        return false;
+      }
+    })().finally(() => {
+      if (activationRef.current === pending) activationRef.current = null;
+      if (playerRef.current === player) setState((s) => ({ ...s, isActivating: false }));
+    });
+    activationRef.current = pending;
+    return pending;
+  };
 
   return {
     ...state,
+    activateHere,
+    retry: () => {
+      setState(EMPTY_STATE);
+      setConnection((value) => value + 1);
+    },
     togglePlay: () => {
-      void playerRef.current?.togglePlay();
+      if (!state.isActive || state.needsGesture) {
+        void activateHere();
+      } else {
+        const player = playerRef.current;
+        if (!player) return;
+        const action = state.paused ? player.activateElement().then(() => player.resume()) : player.pause();
+        void action.catch(() => setState((s) => ({ ...s, lastError: "Spotify could not change playback. Try again." })));
+      }
     },
     nextTrack: () => {
-      void playerRef.current?.nextTrack();
+      const trace = traceRef.current;
+      const player = playerRef.current;
+      if (!player) return;
+      if (trace) trace.skipRequestedAt = Date.now();
+      void player.nextTrack().catch(() => {
+        if (trace) trace.skipRequestedAt = undefined;
+      });
     },
     previousTrack: () => {
       void playerRef.current?.previousTrack();
@@ -352,21 +491,33 @@ export function useSpotifyPlayer(
 // ---------------------------------------------------------------------------
 // Backend helpers
 // ---------------------------------------------------------------------------
-async function fetchToken(): Promise<string> {
-  const r = await fetch(`${API_BASE}/api/auth/spotify-token`);
+class SpotifyAuthorizationRequired extends Error {
+  constructor(readonly connectUrl: string | null) {
+    super("Spotify authorization required");
+  }
+}
+
+async function fetchToken(signal?: AbortSignal): Promise<string> {
+  const r = await fetch(`${API_BASE}/api/auth/spotify-token`, { signal, cache: "no-store" });
+  if (r.status === 401) {
+    const { detail } = await r.json() as { detail?: { connect_url?: string } };
+    throw new SpotifyAuthorizationRequired(detail?.connect_url ?? null);
+  }
   if (!r.ok) throw new Error(`/api/auth/spotify-token ${r.status}`);
   const data = (await r.json()) as { access_token: string };
   return data.access_token;
 }
 
-async function transferPlayback(deviceId: string, attempts = 5): Promise<void> {
+async function transferPlayback(deviceId: string, signal?: AbortSignal): Promise<void> {
   // Spotify 的 transfer playback 是直接打 Spotify Web API，需要用同一个 token
-  const token = await fetchToken();
+  const token = await fetchToken(signal);
+  const attempts = 5;
   // SDK 刚发 ready 时，device_id 往往还没在 Spotify 后端注册好 → 立刻 transfer 会 404
   // （"Device not found"）。这是已知时序竞态，退避重试几次直到设备可见即可。
   for (let i = 0; i < attempts; i++) {
     const resp = await fetch("https://api.spotify.com/v1/me/player", {
       method: "PUT",
+      signal,
       headers: {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",

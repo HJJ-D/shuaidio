@@ -11,7 +11,7 @@
 //   - ":" 开头的行 → 注释（忽略）
 //   - 其他 → 忽略
 
-import { API_BASE, type SseEvent } from "./api";
+import { API_BASE, type SseEvent, type VisibleTrack } from "./api";
 
 export type RecommendSource = "discover" | "library";
 
@@ -20,6 +20,7 @@ export type PostChatStreamArgs = {
   threadId?: string;
   // 推荐来源模式（前端常驻开关）。省略时后端按 "discover" 兜底。
   recommendSource?: RecommendSource;
+  visibleQueue?: VisibleTrack[];
   // 按键强制调工具（深度推荐）。forcedTool="deep_discover" 时 planner 跳过 LLM 选工具。
   // vibe / seedTrackIds 是它的参数；message 仅用于会话历史展示。
   forcedTool?: string;
@@ -41,6 +42,13 @@ export async function* postChatStream(
   const body: Record<string, unknown> = { message: args.message };
   if (args.threadId) body.thread_id = args.threadId;
   if (args.recommendSource) body.recommend_source = args.recommendSource;
+  if (args.visibleQueue) {
+    body.visible_queue = args.visibleQueue.map(({ track_id, name, artist }) => ({
+      track_id,
+      name: name.slice(0, 500),
+      artist: artist.slice(0, 500),
+    }));
+  }
   if (args.forcedTool) body.forced_tool = args.forcedTool;
   if (args.vibe) body.vibe = args.vibe;
   if (args.seedTrackIds && args.seedTrackIds.length > 0)

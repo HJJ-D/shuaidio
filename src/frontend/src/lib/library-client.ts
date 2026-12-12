@@ -13,14 +13,24 @@ export type LikeResult = {
   liked: boolean;
 };
 
+type PlaybackReference = {
+  instanceId: string | null;
+  startedAt: string | null;
+};
+
 async function postLikeAction(
   endpoint: "like" | "unlike",
   trackId: string,
+  playback?: PlaybackReference,
 ): Promise<LikeResult> {
   const r = await fetch(`${API_BASE}/api/library/${endpoint}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ track_id: trackId }),
+    body: JSON.stringify({
+      track_id: trackId,
+      play_instance_id: playback?.instanceId,
+      play_started_at: playback?.startedAt,
+    }),
   });
   if (!r.ok) {
     let detail = `HTTP ${r.status}`;
@@ -36,12 +46,12 @@ async function postLikeAction(
   return { ok: body.ok, trackId: body.track_id, liked: body.liked };
 }
 
-export function likeTrack(trackId: string): Promise<LikeResult> {
-  return postLikeAction("like", trackId);
+export function likeTrack(trackId: string, playback?: PlaybackReference): Promise<LikeResult> {
+  return postLikeAction("like", trackId, playback);
 }
 
-export function unlikeTrack(trackId: string): Promise<LikeResult> {
-  return postLikeAction("unlike", trackId);
+export function unlikeTrack(trackId: string, playback?: PlaybackReference): Promise<LikeResult> {
+  return postLikeAction("unlike", trackId, playback);
 }
 
 /**

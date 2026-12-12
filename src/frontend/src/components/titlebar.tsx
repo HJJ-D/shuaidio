@@ -1,50 +1,52 @@
 "use client";
 
+import { useSyncExternalStore } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { useDrawer } from "@/contexts/drawer-context";
 import { useMapView } from "@/contexts/map-context";
 import { useMiniMode } from "@/contexts/mini-mode-context";
+import { isTauriWindow } from "@/lib/api";
 
 export type TitlebarProps = {
   isOnAir: boolean;
 };
 
-// Tauri 2 在窗口里注入 __TAURI_INTERNALS__；不在 Tauri 里（如 next dev 浏览器）就不调用。
-const inTauri = () =>
-  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+const subscribeToWindow = () => () => {};
+const isServerTauriWindow = () => false;
 
 export function Titlebar({ isOnAir }: TitlebarProps) {
   const { open, toggle } = useDrawer();
   const map = useMapView();
   const mini = useMiniMode();
+  const inTauri = useSyncExternalStore(subscribeToWindow, isTauriWindow, isServerTauriWindow);
 
   const handleMinimize = () => {
-    if (inTauri()) void getCurrentWindow().minimize();
+    void getCurrentWindow().minimize();
   };
   const handleMaximize = () => {
-    if (inTauri()) void getCurrentWindow().toggleMaximize();
+    void getCurrentWindow().toggleMaximize();
   };
   const handleClose = () => {
-    if (inTauri()) void getCurrentWindow().close();
+    void getCurrentWindow().close();
   };
 
   return (
     <div
       data-tauri-drag-region
-      className="relative z-[4] flex h-9 items-center justify-between border-b border-dashed border-rule px-[18px] select-none"
+      className="titlebar relative z-[4] flex h-9 items-center justify-between border-b border-dashed border-rule px-[18px] select-none"
     >
-      <div data-tauri-drag-region className="flex items-center gap-[18px]">
+      <div data-tauri-drag-region className="titlebar-brand flex items-center gap-[18px]">
         <span data-tauri-drag-region className="font-pixel text-[26px] tracking-[2px] text-ink">
           moodj
         </span>
-        <span data-tauri-drag-region className="flex items-center gap-2 text-[11px] tracking-[3px] text-ember">
+        <span data-tauri-drag-region className="titlebar-onair flex items-center gap-2 text-[11px] tracking-[3px] text-ember">
           <span className={isOnAir ? "onair-dot" : "onair-dot idle"} />
           ON AIR
         </span>
       </div>
 
-      <div className="flex items-center gap-[18px] text-[18px] text-ink-faded">
+      <div className="titlebar-actions flex items-center gap-[18px] text-[18px] text-ink-faded">
         <button
           type="button"
           onClick={map.toggle}
@@ -67,6 +69,7 @@ export function Titlebar({ isOnAir }: TitlebarProps) {
         >
           ▤ QUEUE
         </button>
+        {inTauri && <>
         <button
           type="button"
           onClick={mini.enter}
@@ -91,6 +94,7 @@ export function Titlebar({ isOnAir }: TitlebarProps) {
         <WinCtrlButton onClick={handleMinimize} label="Minimize">—</WinCtrlButton>
         <WinCtrlButton onClick={handleMaximize} label="Maximize">▢</WinCtrlButton>
         <WinCtrlButton onClick={handleClose} label="Close">×</WinCtrlButton>
+        </>}
       </div>
     </div>
   );

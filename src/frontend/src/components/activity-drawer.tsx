@@ -24,6 +24,7 @@ export function ActivityDrawer({ children }: ActivityDrawerProps) {
       />
       <aside
         className={open ? "activity-drawer open" : "activity-drawer"}
+        inert={!open}
         {...(open ? {} : { "aria-hidden": true as const })}
       >
         <div className="drawer-head">

@@ -11,6 +11,8 @@ export type PlayerProps = {
   duration: number;
   isPlaying: boolean;
   isLiked: boolean;
+  status?: string;
+  action?: ReactNode;
   onPrevious?: () => void;
   onPlayPause?: () => void;
   onNext?: () => void;
@@ -42,6 +44,8 @@ export function Player({
   duration,
   isPlaying,
   isLiked,
+  status,
+  action,
   onPrevious,
   onPlayPause,
   onNext,
@@ -61,18 +65,18 @@ export function Player({
     : artist.toUpperCase();
 
   return (
-    <div className="grid grid-cols-[92px_1fr_auto] items-center gap-[18px] border border-rule bg-[rgba(42,31,21,0.04)] px-[18px] py-[14px]">
+    <section aria-label="Spotify player" className="player-panel grid grid-cols-[92px_minmax(0,1fr)_auto] items-center gap-[18px] border border-rule bg-[rgba(42,31,21,0.04)] px-[18px] py-[14px]">
       <div
         className={`player-cover${coverArt ? " has-art" : ""}`}
         style={coverArt ? { backgroundImage: `url(${coverArt})` } : undefined}
         aria-hidden
       />
 
-      <div className="min-w-0">
-        <div className="font-typewriter text-[24px] leading-none tracking-[0.5px] text-ink">
+      <div className="player-info min-w-0">
+        <div className="player-track font-typewriter text-[24px] leading-none tracking-[0.5px] text-ink">
           {trackTitle}
         </div>
-        <div className="mt-0.5 font-mono text-[11px] tracking-[2px] text-ink-faded">
+        <div className="player-meta mt-0.5 font-mono text-[11px] tracking-[2px] text-ink-faded">
           {meta}
         </div>
 
@@ -92,7 +96,7 @@ export function Player({
         </div>
       </div>
 
-      <div className="flex items-center gap-2">
+      <div className="player-transport flex items-center gap-2">
         <TransportButton onClick={onPrevious} ariaLabel="Previous track">
           ⏮
         </TransportButton>
@@ -110,14 +114,21 @@ export function Player({
         <button
           type="button"
           onClick={onLike}
+          disabled={!onLike}
           aria-label={isLiked ? "Unlike" : "Like"}
           aria-pressed={isLiked ? "true" : "false"}
-          className="ml-3 text-[22px] leading-none text-ember cursor-pointer bg-transparent border-0 p-0"
+          className="player-like ml-3 text-[22px] leading-none text-ember cursor-pointer bg-transparent border-0 p-0 disabled:opacity-40"
         >
           {isLiked ? "♥" : "♡"}
         </button>
       </div>
-    </div>
+      {(status || action) && (
+        <div className="player-connection">
+          {status && <p role="status">{status}</p>}
+          {action}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -136,9 +147,10 @@ function TransportButton({
     <button
       type="button"
       onClick={onClick}
+      disabled={!onClick}
       aria-label={ariaLabel}
       className={
-        "player-btn flex items-center justify-center " +
+        "player-btn flex items-center justify-center disabled:opacity-40 " +
         (big ? "h-[50px] w-[50px] text-[20px]" : "h-[44px] w-[44px] text-[18px]")
       }
     >
