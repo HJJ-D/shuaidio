@@ -49,12 +49,13 @@ DEFAULT_MODELS = {
     "anthropic": "claude-sonnet-4-6",
     "openai": "gpt-5.4-mini",
     "google": "gemini-2.5-flash",
+    "zhipu": "glm-4-flash",
 }
 
 
 def _llm_args() -> list[str]:
-    provider = (os.environ.get("LLM_PROVIDER") or "google").lower()
-    model = DEFAULT_MODELS.get(provider, DEFAULT_MODELS["google"])
+    provider = (os.environ.get("LLM_PROVIDER") or "openai").lower()
+    model = DEFAULT_MODELS.get(provider, DEFAULT_MODELS["openai"])
     return ["--provider", provider, "--model", model]
 
 

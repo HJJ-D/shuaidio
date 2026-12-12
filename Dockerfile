@@ -28,8 +28,8 @@ RUN pip install --no-cache-dir \
         --index-url https://download.pytorch.org/whl/cu128
 
 # 再装其余依赖（改代码不会让这一层失效）
-COPY requirements-docker.txt ./
-RUN pip install --no-cache-dir -r requirements-docker.txt
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
 
 # 最后拷贝源码（变动最频繁，放最后）
 COPY src/ ./src/

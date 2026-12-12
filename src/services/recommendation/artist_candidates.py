@@ -16,12 +16,11 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from src.agent.llm import Provider, get_llm
+from src.agent.llm import Provider, get_llm, get_structured_llm, invoke_llm
 from src.services.recommendation.types import LLMCandidate
 
 log = logging.getLogger(__name__)
@@ -70,6 +69,8 @@ def generate_artist_candidates(
     n: int = 20,
     provider: Provider | None = None,
     model: str | None = None,
+    *,
+    vibe: str | None = None,
 ) -> list[LLMCandidate]:
     """LLM 召回某艺人本人的歌（按画像排序）。返回 LLMCandidate（artist 已填规范名）。
 
@@ -93,16 +94,19 @@ def generate_artist_candidates(
         if rendered:
             profile_block = rendered
 
-    llm = get_llm(provider=provider, model=model, temperature=0.5)
-    structured = llm.with_structured_output(_SongTitles)
+    llm = get_llm(provider=provider, model=model, temperature=0.7, managed_retries=True)
+    structured = get_structured_llm(llm, _SongTitles, provider)
 
     system = SystemMessage(
         content=_SYSTEM_PROMPT.format(artist=name, n=n, profile_block=profile_block)
     )
-    user = HumanMessage(content=f"请列出 {n} 首「{name}」的歌。")
+    request = f"请列出 {n} 首「{name}」的歌。"
+    if vibe:
+        request += f"这次要听「{vibe}」。先满足这个听感，再参考画像来排序。"
+    user = HumanMessage(content=request)
 
     try:
-        result = structured.invoke([system, user])
+        result = invoke_llm(structured, [system, user], operation="artist_candidates")
     except Exception as e:  # noqa: BLE001
         log.exception("LLM 召回艺人歌曲失败 artist=%r: %s", name, e)
         return []

@@ -8,9 +8,12 @@
 import os
 from pathlib import Path
 
+import requests
 import spotipy
 from dotenv import load_dotenv
 from spotipy.oauth2 import SpotifyOAuth
+
+from src.retry import call_with_retry
 
 # 项目根目录
 ROOT_DIR = Path(__file__).resolve().parents[3]
@@ -42,24 +45,29 @@ SCOPES = [
 TOKEN_CACHE_PATH = ROOT_DIR / "data" / ".spotify_token_cache"
 
 
-def get_spotify_client() -> spotipy.Spotify:
-    """获取已授权的 Spotify 客户端。
+class _SpotifyClient(spotipy.Spotify):
+    def _get(self, url, args=None, payload=None, **kwargs):
+        read = super()._get
+        return call_with_retry("spotify_read", lambda: read(url, args, payload, **kwargs))
 
-    首次调用会打开浏览器进行 OAuth 授权。
-    后续调用自动使用缓存的 token（过期会自动刷新）。
-    """
+
+def spotify_oauth(*, redirect_uri: str | None = None) -> SpotifyOAuth:
+    """Share credentials, scopes and the token cache across OAuth entry points."""
     TOKEN_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-    auth_manager = SpotifyOAuth(
+    return SpotifyOAuth(
         client_id=os.environ["SPOTIFY_CLIENT_ID"],
         client_secret=os.environ["SPOTIFY_CLIENT_SECRET"],
-        redirect_uri=os.environ["SPOTIFY_REDIRECT_URI"],
+        redirect_uri=redirect_uri or os.environ["SPOTIFY_REDIRECT_URI"],
         scope=" ".join(SCOPES),
         cache_path=str(TOKEN_CACHE_PATH),
-        open_browser=True,
+        open_browser=redirect_uri is None,
     )
 
-    return spotipy.Spotify(auth_manager=auth_manager)
+
+def get_spotify_client() -> spotipy.Spotify:
+    """获取 Spotify 客户端，首次 CLI 授权会打开浏览器。"""
+    # 复用连接池。Requests 默认 adapter 不会重试，播放等写请求只发送一次。
+    return _SpotifyClient(auth_manager=spotify_oauth(), requests_session=requests.Session())
 
 
 def test_connection():

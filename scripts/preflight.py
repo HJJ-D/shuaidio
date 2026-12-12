@@ -188,14 +188,19 @@ def check_spotify_env() -> None:
 
 
 def check_llm_env() -> None:
-    provider = (_val("LLM_PROVIDER") or "google").lower()
+    provider = (_val("LLM_PROVIDER") or "openai").lower()
     key_for = {
         "google": "GOOGLE_API_KEY",
         "openai": "OPENAI_API_KEY",
         "anthropic": "ANTHROPIC_API_KEY",
+        "zhipu": "ZHIPUAI_API_KEY",
     }
     if provider not in key_for:
-        record(FAIL, f"LLM_PROVIDER={provider!r} unknown", "Use google / openai / anthropic.")
+        record(
+            FAIL,
+            f"LLM_PROVIDER={provider!r} unknown",
+            "Use openai / zhipu / google / anthropic.",
+        )
         return
     key = key_for[provider]
     if _filled(key):

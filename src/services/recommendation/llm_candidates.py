@@ -20,7 +20,7 @@ from typing import Optional
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from src.agent.llm import Provider, get_llm
+from src.agent.llm import Provider, get_llm, get_structured_llm, invoke_llm
 from src.services.recommendation.types import LLMCandidate, ResolvedSeed
 
 log = logging.getLogger(__name__)
@@ -147,15 +147,15 @@ def generate_candidates(
         log.warning("generate_candidates 收到 kind=not_found 的 seed，跳过")
         return []
 
-    llm = get_llm(provider=provider, model=model, temperature=0.7)
-    structured = llm.with_structured_output(_CandidateList)
+    llm = get_llm(provider=provider, model=model, temperature=0.7, managed_retries=True)
+    structured = get_structured_llm(llm, _CandidateList, provider)
 
     context = _format_context(seed, vibe, user_profile, library_anchors)
     system = SystemMessage(content=_SYSTEM_PROMPT.format(context_block=context))
     user = HumanMessage(content=f"请输出 {n} 首候选。")
 
     try:
-        result = structured.invoke([system, user])
+        result = invoke_llm(structured, [system, user], operation="llm_candidates")
     except Exception as e:  # noqa: BLE001
         log.exception("LLM 候选生成失败: %s", e)
         return []

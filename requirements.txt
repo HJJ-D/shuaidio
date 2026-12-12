@@ -39,7 +39,8 @@ langgraph==1.1.6
 langgraph-checkpoint==4.1.1
 langgraph-checkpoint-postgres==3.1.0
 langchain==1.2.15
-langchain-core==1.4.0
+langchain-core==1.7.7
+langsmith==0.14.17
 langchain-text-splitters==1.1.1
 langchain-google-genai==4.2.1     # default LLM provider
 langchain-openai==1.2.1
