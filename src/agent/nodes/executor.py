@@ -17,7 +17,7 @@ destructive tool（见 src/agent/tools.py 的 DESTRUCTIVE_TOOLS）在执行前�
 继续。
 
 LangGraph 在节点恢复时**会重跑整个节点函数**，并按 interrupt 调用顺序返回 resume 值，
-所以本节点不需要自己管"哪些已经确认过"。
+所以先收齐本批确认，再执行工具，避免恢复时重复已经执行的动作。
 
 # checkpointer 依赖
 
@@ -31,16 +31,23 @@ import logging
 import sys
 from typing import Any, Optional
 
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.runnables.config import var_child_runnable_config
-from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import interrupt
 
 from src.agent.candidates import parse_candidates
 from src.agent.playback_state import get_now_playing
+from src.agent.quality import (
+    build_quality_report,
+    latest_details,
+    reset_quality_detail_sink,
+    set_quality_detail_sink,
+)
 from src.agent.state import DJState
 from src.agent.state_context import reset_current_state, set_current_state
 from src.agent.tools import ALL_TOOLS, DESTRUCTIVE_TOOLS
+from src.retry import is_transient_error
 
 log = logging.getLogger(__name__)
 
@@ -109,7 +116,7 @@ def _summarize(tool_name: str, args: dict[str, Any]) -> str:
 
 
 async def _run_tool(name: str, args: dict[str, Any]) -> str:
-    """异步执行单个工具，捕获异常返回字符串结果。
+    """异步执行单个工具。
 
     用 `ainvoke` 而不是 `invoke`：langchain Tool 的 ainvoke 对 sync 工具会自动
     在线程池里跑，对 async 工具直接 await — 一份代码兼容两种。这是 Phase 4.2c
@@ -118,12 +125,7 @@ async def _run_tool(name: str, args: dict[str, Any]) -> str:
     tool = _TOOL_BY_NAME.get(name)
     if tool is None:
         return f"（未知工具 {name}）"
-    try:
-        result = await tool.ainvoke(args or {})
-    except Exception as e:  # noqa: BLE001
-        log.exception("tool %s failed", name)
-        return f"工具 {name} 执行失败: {type(e).__name__}: {e}"
-    return str(result)
+    return str(await tool.ainvoke(args or {}))
 
 
 async def executor(state: DJState, *, config: RunnableConfig) -> dict:
@@ -163,32 +165,38 @@ async def _run_executor(state: DJState) -> dict:
     if last is None or not getattr(last, "tool_calls", None):
         return {"messages": []}
 
+    confirmations = {}
+    for index, tc in enumerate(last.tool_calls):
+        name = _tc_field(tc, "name", "?")
+        if name in DESTRUCTIVE_TOOLS:
+            args = _tc_field(tc, "args", {}) or {}
+            confirmations[index] = interrupt(
+                {
+                    "type": "tool_confirmation",
+                    "tool": name,
+                    "args": args,
+                    "summary": _summarize(name, args),
+                }
+            )
+
     # 拷贝旧 session list（每轮内部追加，return 时整体覆盖回 state）
     session_played = list(state.get("session_played_ids") or [])
     session_recommended = list(state.get("session_recommended_ids") or [])
+    quality_reports = list(state.get("quality_reports") or [])
+    quality_details: list[tuple[str, dict]] = []
 
-    # 把 state 写进 contextvar，给需要"推断默认参数"的工具用
-    # （比如 dislike_recommendation 在 track_id 为空时翻历史找最近候选；
-    # search_by_vibe / recommend_like 通过 build_exclusion_set 读 session_*_ids）
+    # 推荐工具从 state 读取会话去重记录，播放工具读取候选来源。
     state_token = set_current_state(state)
+    quality_token = set_quality_detail_sink(quality_details)
     try:
         tool_messages: list[ToolMessage] = []
-        for tc in last.tool_calls:
+        for index, tc in enumerate(last.tool_calls):
             name = _tc_field(tc, "name", "?")
             args = _tc_field(tc, "args", {}) or {}
             call_id = _tc_field(tc, "id")
 
-            if name in DESTRUCTIVE_TOOLS:
-                decision = interrupt(
-                    {
-                        "type": "tool_confirmation",
-                        "tool": name,
-                        "args": args,
-                        "summary": _summarize(name, args),
-                    }
-                )
-                # decision 由前端 Command(resume=...) 提供
-                # 期望结构: {"approved": bool, "reason": str | None}
+            if index in confirmations:
+                decision = confirmations[index]
                 approved = bool(decision and decision.get("approved"))
                 if not approved:
                     reason = (decision or {}).get("reason") or "用户取消"
@@ -205,19 +213,36 @@ async def _run_executor(state: DJState) -> dict:
             # 工具失败时 set_now_playing 不会被调，after 与 before 同，自动跳过。
             before_meta = get_now_playing() if name in _PLAY_TOOLS else None
 
-            result_text = await _run_tool(name, args)
+            detail_start = len(quality_details)
+            status = "success"
+            try:
+                result_text = await _run_tool(name, args)
+            except Exception as error:
+                log.exception("tool %s failed", name)
+                status = "error"
+                result_text = f"工具 {name} 执行失败"
+                if is_transient_error(error):
+                    result_text += "，上游服务暂时不可用。"
             tool_messages.append(
-                ToolMessage(name=name, tool_call_id=call_id, content=result_text)
+                ToolMessage(name=name, tool_call_id=call_id, content=result_text, status=status)
             )
 
             # ---- 中期-A session 去重数据采集 ----
             if name in _RECOMMEND_TOOLS:
                 cand_ids = [c["track_id"] for c in parse_candidates(result_text)]
+                details = (
+                    {"flags": ["tool_execution_error"]}
+                    if status == "error"
+                    else latest_details(quality_details[detail_start:], name)
+                )
+                quality_reports.append(
+                    build_quality_report(name, result_text, args, details)
+                )
                 if cand_ids:
                     session_recommended = _append_capped(
                         session_recommended, cand_ids, _SESSION_CAP
                     )
-            elif name in _PLAY_TOOLS:
+            elif name in _PLAY_TOOLS and status == "success":
                 after_meta = get_now_playing()
                 if (
                     after_meta is not None
@@ -232,6 +257,8 @@ async def _run_executor(state: DJState) -> dict:
             "messages": tool_messages,
             "session_played_ids": session_played,
             "session_recommended_ids": session_recommended,
+            "quality_reports": quality_reports,
         }
     finally:
+        reset_quality_detail_sink(quality_token)
         reset_current_state(state_token)

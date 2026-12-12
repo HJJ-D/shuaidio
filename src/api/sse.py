@@ -5,7 +5,9 @@
 - intent        意图分类结果
 - tool_call     工具调用即将开始
 - tool_result   工具返回（candidates 解析为结构化）
+- queue         通过反思并发布的当前候选队列
 - reflection    reflector 节点判定结果（ok / 重试 / 放弃）
+- quality       推荐工具的统一质量报告
 - interrupt     HITL 拦截，等用户确认（destructive tool）
 - token         responder 流式 token
 - message       完整一条 AI 消息（responder 跑完）
@@ -53,6 +55,15 @@ def tool_result(name: str, call_id: str | None, raw: str, candidates: list[dict]
     )
 
 
+def queue(
+    tool: str, vibe_query: str | None, candidates: list[dict], *, context_id: str | None = None
+) -> SSEEvent:
+    data = {"tool": tool, "vibe_query": vibe_query, "candidates": candidates}
+    if context_id:
+        data["context_id"] = context_id
+    return SSEEvent("queue", data)
+
+
 def token(text: str) -> SSEEvent:
     return SSEEvent("token", {"text": text})
 
@@ -86,6 +97,10 @@ def reflection(
     )
 
 
+def quality(report: dict[str, Any]) -> SSEEvent:
+    return SSEEvent("quality", report)
+
+
 def interrupt_event(
     interrupt_id: str,
     tool_name: str,
@@ -110,7 +125,9 @@ __all__ = [
     "intent",
     "tool_call",
     "tool_result",
+    "queue",
     "reflection",
+    "quality",
     "deep_progress",
     "interrupt_event",
     "token",

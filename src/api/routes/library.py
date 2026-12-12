@@ -29,15 +29,17 @@ Spotify Liked Songs 是真相源；本地只缓存。is-liked 查询走 Spotify
 
 from __future__ import annotations
 
-import json
 import logging
 import time
+from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
+from src.agent.playback_state import meta_at_play_start
 from src.db.connection import conn_ctx
+from src.services.memory.file_memory import mark_memory_dirty
 from src.services.recommendation.itunes_enrich import run_embedding_blocking
 
 log = logging.getLogger(__name__)
@@ -73,6 +75,23 @@ def _cache_set(track_id: str, liked: bool) -> None:
 # ---------------------------------------------------------------------------
 class TrackIdBody(BaseModel):
     track_id: str = Field(min_length=1, max_length=64)
+    play_instance_id: str | None = Field(default=None, min_length=1, max_length=64)
+    play_started_at: datetime | None = None
+
+
+def _record_feedback(cur, track_id: str, action: str, body: TrackIdBody) -> None:
+    meta = (
+        meta_at_play_start(track_id, body.play_started_at)
+        if body.play_instance_id and body.play_started_at else None
+    )
+    cur.execute(
+        """
+        INSERT INTO user_events (track_id, action, context, context_id, play_instance_id)
+        VALUES (%s, %s, '{}'::jsonb,
+            (SELECT id FROM chat_messages WHERE id = %s AND role = 'user'), %s)
+        """,
+        (track_id, action, meta.context_id if meta else None, body.play_instance_id),
+    )
 
 
 class LikeResponse(BaseModel):
@@ -96,7 +115,8 @@ def _spotify_err(e: Exception) -> str:
     """
     status_code = getattr(e, "http_status", None)
     msg = getattr(e, "msg", None) or str(e)
-    return f"{type(e).__name__}({status_code}): {msg}" if status_code else f"{type(e).__name__}: {msg}"
+    label = f"{type(e).__name__}({status_code})" if status_code else type(e).__name__
+    return f"{label}: {msg}"
 
 
 def _spotify_contains(track_ids: list[str]) -> dict[str, bool]:
@@ -291,11 +311,9 @@ def like_track(body: TrackIdBody, background_tasks: BackgroundTasks) -> LikeResp
                 """,
                 (track_id,),
             )
-            cur.execute(
-                "INSERT INTO user_events (track_id, action, context) "
-                "VALUES (%s, 'like', %s::jsonb);",
-                (track_id, json.dumps({})),
-            )
+            _record_feedback(cur, track_id, "like", body)
+        if body.play_instance_id:
+            mark_memory_dirty()
     except Exception:  # noqa: BLE001
         # Spotify 那边已 like，本地同步失败仅 log 不阻塞主流程
         log.exception("library/like 本地同步失败 (track_id=%s)", track_id)
@@ -340,11 +358,9 @@ def unlike_track(body: TrackIdBody) -> LikeResponse:
 
     try:
         with conn_ctx() as conn, conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO user_events (track_id, action, context) "
-                "VALUES (%s, 'unlike', %s::jsonb);",
-                (track_id, json.dumps({})),
-            )
+            _record_feedback(cur, track_id, "unlike", body)
+        if body.play_instance_id:
+            mark_memory_dirty()
     except Exception:  # noqa: BLE001
         log.exception("library/unlike 写 user_events 失败 (track_id=%s)", track_id)
 

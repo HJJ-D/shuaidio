@@ -1,6 +1,6 @@
 """Agent 端的"当前在播歌曲"轻量元数据缓存。
 
-只缓存 source / vibe_query 这类**Spotify 不知道的语义信息**。真实的播放进度
+缓存 source、vibe_query 和场景引用等 Spotify 未提供的归因信息。真实的播放进度
 (`progress_ms`) 和 track_id 由前端 SDK push 事件 / Spotify currently-playing
 API 给。
 
@@ -13,7 +13,10 @@ API 给。
 
 Spotify 端不存这些语义信息，所以我们在 agent / playback 端点触发 play 时缓存一份。
 
-# 两槽位设计：_now + _pending_finalize (Phase 6.4 Round 2)
+# 归因方式
+
+新版播放器按实例的开始时间匹配相应推荐批次。旧客户端使用 _now 和
+_pending_finalize 两个槽位，以及当前批次中的后续曲目。
 
 之前单槽位 `_now` 在"backend 已经 set 了下一首的 meta，但 SDK push 上一首
 finalize 的事件还没到"这个窗口里会丢上一首的归因。
@@ -36,8 +39,9 @@ finalize 它时通过 pop_pending_for_track 取回。详见 docs/recommend_workf
 from __future__ import annotations
 
 import threading
+from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 _lock = threading.Lock()
@@ -51,15 +55,18 @@ class NowPlayingMeta:
     source: str  # 'recommendation' | 'liked_songs' | 'on_demand' | 'queue' | 'unknown'
     vibe_query: Optional[str] = None
     started_at_local: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    context_id: str | None = None
 
 
 # 模块级单例。None = 当前 agent 没主动触发任何播放。
 _now: Optional[NowPlayingMeta] = None
 # 上一首的 meta，等 SDK push 它的 finalize 事件时被取走。
 _pending_finalize: Optional[NowPlayingMeta] = None
+_queued: dict[str, NowPlayingMeta] = {}
+_batches: deque[tuple[NowPlayingMeta, set[str]]] = deque(maxlen=32)
 
 
-def set_now_playing(meta: NowPlayingMeta) -> None:
+def set_now_playing(meta: NowPlayingMeta, queued_track_ids: list[str] | None = None) -> None:
     """设置新的当前播放 meta。如果旧的 _now 是不同的歌，先暂存到 pending。"""
     global _now, _pending_finalize
     with _lock:
@@ -67,6 +74,15 @@ def set_now_playing(meta: NowPlayingMeta) -> None:
             # 旧的 _now 还没被 SDK push 来 finalize，暂存
             _pending_finalize = _now
         _now = meta
+        _batches.append((meta, {meta.track_id, *(queued_track_ids or [])}))
+        _queued.clear()
+        _queued.update({
+            track: NowPlayingMeta(
+                track_id=track, source=meta.source, vibe_query=meta.vibe_query,
+                started_at_local=meta.started_at_local, context_id=meta.context_id,
+            )
+            for track in queued_track_ids or [] if track != meta.track_id
+        })
 
 
 def get_now_playing() -> Optional[NowPlayingMeta]:
@@ -78,6 +94,8 @@ def clear_now_playing() -> None:
     global _now
     with _lock:
         _now = None
+        _queued.clear()
+        _batches.clear()
 
 
 def pop_pending_for_track(track_id: str) -> Optional[NowPlayingMeta]:
@@ -106,4 +124,21 @@ def resolve_meta_for_track(track_id: str) -> Optional[NowPlayingMeta]:
     with _lock:
         if _now is not None and _now.track_id == track_id:
             return _now
-        return None
+        return _queued.pop(track_id, None)
+
+
+def meta_at_play_start(track_id: str, started_at: datetime) -> NowPlayingMeta | None:
+    """Find the batch active when the SDK observed this playback instance start."""
+    if started_at.tzinfo is None:
+        started_at = started_at.replace(tzinfo=timezone.utc)
+    with _lock:
+        batch = max(
+            (entry for entry in _batches if entry[0].started_at_local <= started_at),
+            key=lambda entry: entry[0].started_at_local,
+            default=None,
+        )
+        if batch:
+            meta, tracks = batch
+            if track_id in tracks and started_at - meta.started_at_local <= timedelta(hours=6):
+                return meta
+    return None

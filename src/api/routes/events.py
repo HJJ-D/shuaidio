@@ -7,10 +7,10 @@ POST /api/events/play
 
 Schema 见 src/db/schema.sql 的 play_history 段，设计见 docs/recommend_workflow.md §3。
 
-# Phase 6.4 Round 2 变化：SDK 是唯一 writer + source/vibe 归因
+# SDK 是唯一 writer。带播放实例 ID 的请求按开始时间匹配推荐批次。
 - 这个端点现在是 play_history 的**唯一**写入路径（agent tools / playback 路由不再
   调 _finalize_current_play）
-- source / vibe_query 如果请求 body 没给，会回退到 `playback_state.resolve_meta_for_track()`:
+- 老客户端缺少播放实例 ID 时，仍由 `playback_state.resolve_meta_for_track()` 归因：
     1. 先从 pending（agent / playback 触发新歌时暂存的上一首 meta）取
     2. 否则匹配当前 _now_playing_meta
     3. 都不匹配 → source=NULL（自然结束 + 用户未让 agent 触发的场景，归因丢失，可接受）
@@ -20,7 +20,7 @@ Schema 见 src/db/schema.sql 的 play_history 段，设计见 docs/recommend_wor
 - track_id 必须已存在于 tracks 表（FK 约束）。正常播放路径下 Liked Songs 和
   recommend_like 候选都会先入 tracks，所以这是合理约束。
 - started_at 由**前端给**（用户实际开始播放的时间），后端只填 created_at。
-- 不做服务端去重 — 同一首循环播放就该多条记录（这是偏好信号）。
+- 同一播放实例的重复上报复用同一行。不同实例各自保留。
 """
 
 from __future__ import annotations
@@ -32,8 +32,9 @@ from typing import Literal, Optional
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
 
-from src.agent.playback_state import resolve_meta_for_track
+from src.agent.playback_state import meta_at_play_start, resolve_meta_for_track
 from src.db.connection import conn_ctx
+from src.services.memory.file_memory import mark_memory_dirty
 
 log = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ router = APIRouter()
 # ---------------------------------------------------------------------------
 # Request / Response schema
 # ---------------------------------------------------------------------------
-PlaySource = Literal["recommendation", "liked_songs", "queue", "unknown"]
+PlaySource = Literal["recommendation", "liked_songs", "on_demand", "queue", "unknown"]
 
 
 class PlayEvent(BaseModel):
@@ -60,6 +61,8 @@ class PlayEvent(BaseModel):
     # source / vibe_query 现在都 Optional。前端不知道时留空，后端从 _now_playing_meta 推断。
     source: Optional[PlaySource] = None
     vibe_query: Optional[str] = Field(default=None, max_length=500)
+    play_instance_id: str | None = Field(default=None, min_length=1, max_length=64)
+    end_reason: Literal["skip", "ended", "track_changed", "closed"] | None = None
 
     @field_validator("played_ms")
     @classmethod
@@ -95,22 +98,26 @@ def post_play_event(event: PlayEvent) -> PlayEventResponse:
     # ---- 归因：source / vibe_query 没给的话从 backend meta 回退（Round 2） ----
     source = event.source
     vibe_query = event.vibe_query
-    if source is None or vibe_query is None:
-        meta = resolve_meta_for_track(event.track_id)
-        if meta is not None:
-            if source is None:
-                source = meta.source
-            if vibe_query is None:
-                vibe_query = meta.vibe_query
-    # 仍可能是 None — 自然结束 + 没经过 agent / UI 触发的场景，source/vibe 留 NULL
+    meta = (
+        meta_at_play_start(event.track_id, event.started_at) if event.play_instance_id
+        else resolve_meta_for_track(event.track_id)
+    )
+    if meta is not None:
+        source = source or meta.source
+        vibe_query = vibe_query if vibe_query is not None else meta.vibe_query
+    context_id = meta.context_id if meta else None
 
     try:
         with conn_ctx() as conn, conn.cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO play_history (
-                    track_id, started_at, played_ms, duration_ms, source, vibe_query
-                ) VALUES (%s, %s, %s, %s, %s, %s)
+                    track_id, started_at, played_ms, duration_ms, source, vibe_query,
+                    context_id, play_instance_id, end_reason
+                ) VALUES (%s, %s, %s, %s, %s, %s,
+                    (SELECT id FROM chat_messages WHERE id = %s AND role = 'user'), %s, %s)
+                ON CONFLICT (play_instance_id) DO UPDATE
+                SET context_id = COALESCE(play_history.context_id, EXCLUDED.context_id)
                 RETURNING id, completion_ratio;
                 """,
                 (
@@ -120,6 +127,9 @@ def post_play_event(event: PlayEvent) -> PlayEventResponse:
                     event.duration_ms,
                     source,
                     vibe_query,
+                    context_id,
+                    event.play_instance_id,
+                    event.end_reason,
                 ),
             )
             row = cur.fetchone()
@@ -138,6 +148,8 @@ def post_play_event(event: PlayEvent) -> PlayEventResponse:
             detail=f"insert failed: {type(e).__name__}",
         ) from e
 
+    if context_id:
+        mark_memory_dirty()
     return PlayEventResponse(
         id=row[0],
         completion_ratio=row[1],

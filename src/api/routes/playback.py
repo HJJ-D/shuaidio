@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException, status
@@ -52,7 +53,10 @@ def _raise_for_play_error(err: str) -> None:
     if err == "no_active_device":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="没有 active 的 Spotify 设备（请先在窗口里点一下 ▶ 激活，或在手机 Spotify 上随便播一首）",
+            detail=(
+                "没有 active 的 Spotify 设备。请点 Play on this device，"
+                "或在 Spotify 客户端开始播放。"
+            ),
         )
     if err == "premium_required_or_restricted":
         raise HTTPException(
@@ -69,6 +73,8 @@ class PlayTrackRequest(BaseModel):
     track_id: str = Field(min_length=1, max_length=64)
     source: PlaySource = "queue"
     vibe_query: Optional[str] = Field(default=None, max_length=500)
+    context_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    device_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class PlayTrackResponse(BaseModel):
@@ -80,7 +86,8 @@ class PlayTrackResponse(BaseModel):
 async def play_track(req: PlayTrackRequest) -> PlayTrackResponse:
     """UI 直触：播放某首歌。"""
     # 1) 启动新播放（Spotify SDK 会自动 finalize 上一首通过 /api/events/play）
-    ok, err = await start_play(track_id=req.track_id)
+    started_at = datetime.now(timezone.utc)
+    ok, err = await start_play(track_id=req.track_id, device_id=req.device_id)
     if not ok:
         _raise_for_play_error(err)
 
@@ -91,6 +98,8 @@ async def play_track(req: PlayTrackRequest) -> PlayTrackResponse:
             track_id=req.track_id,
             source=req.source,
             vibe_query=req.vibe_query,
+            context_id=req.context_id,
+            started_at_local=started_at,
         )
     )
 
@@ -105,6 +114,8 @@ class PlayAllRequest(BaseModel):
     track_ids: list[str] = Field(min_length=1, max_length=MAX_PLAY_ALL)
     source: PlaySource = "queue"
     vibe_query: Optional[str] = Field(default=None, max_length=500)
+    context_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    device_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class PlayAllResponse(BaseModel):
@@ -116,11 +127,10 @@ class PlayAllResponse(BaseModel):
 async def play_all(req: PlayAllRequest) -> PlayAllResponse:
     """UI 直触：把整条 queue 排上播放。
 
-    第一首立即起播，其余进 Spotify 原生队列（⏭ 逐首推进）。归因 meta 只为
-    首首登记——后续歌曲由 Spotify 自动推进，SDK push 时取不到 pending 会回退
-    到默认归因，这与单 pending 槽的设计一致（见 playback_state.py）。
+    第一首立即起播，其余进 Spotify 原生队列并沿用这批候选的来源。
     """
-    ok, err = await sp_start_play_many(track_ids=req.track_ids)
+    started_at = datetime.now(timezone.utc)
+    ok, err = await sp_start_play_many(track_ids=req.track_ids, device_id=req.device_id)
     if not ok:
         _raise_for_play_error(err)
 
@@ -129,7 +139,10 @@ async def play_all(req: PlayAllRequest) -> PlayAllResponse:
             track_id=req.track_ids[0],
             source=req.source,
             vibe_query=req.vibe_query,
-        )
+            context_id=req.context_id,
+            started_at_local=started_at,
+        ),
+        queued_track_ids=req.track_ids[1:],
     )
 
     return PlayAllResponse(ok=True, count=len(req.track_ids))

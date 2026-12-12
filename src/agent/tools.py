@@ -26,11 +26,13 @@ import math
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import numpy as np
 from langchain_core.tools import tool
 
+from src.agent.quality import record_quality_details
+from src.agent.state_context import get_current_state
 from src.db.connection import conn_ctx
 from src.services.clap.encoder import CLAPEncoder
 
@@ -40,6 +42,27 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_CKPT = ROOT_DIR / "clap_ckpt" / "music_audioset_epoch_15_esc_90.14.pt"
 
 _encoder: Optional[CLAPEncoder] = None
+
+
+def _record_pipeline_quality(tool_name: str, metrics: dict) -> None:
+    """把共享推荐流水线指标归一化后写入本次工具调用的质量详情。"""
+    flags = list(metrics.get("flags") or [])
+    resolution = metrics.get("resolution_rate")
+    coverage = metrics.get("embedding_coverage")
+    if resolution is not None and resolution < 0.5:
+        flags.append("low_spotify_resolution_rate")
+    if coverage is not None and coverage < 0.8:
+        flags.append("low_embedding_coverage")
+    if not metrics.get("seed_embedding_available", True):
+        flags.append("seed_embedding_missing")
+    record_quality_details(
+        tool_name,
+        requested_count=metrics.get("requested_count", 0),
+        resolution_rate=resolution,
+        embedding_coverage=coverage,
+        hard_constraints=metrics.get("hard_constraints") or {},
+        flags=list(dict.fromkeys(flags)),
+    )
 
 
 def get_encoder() -> CLAPEncoder:
@@ -113,12 +136,46 @@ def search_by_vibe(query: str, top_k: int = 10) -> str:
         LIMIT %s;
     """
 
+    seed_ids = (get_current_state() or {}).get("scene_seed_ids") or []
     with conn_ctx() as conn, conn.cursor() as cur:
-        cur.execute(sql, (text_emb, exclusion, text_emb, top_k))
+        cur.execute(sql, (text_emb, exclusion, text_emb, top_k * 3 if seed_ids else top_k))
         rows = cur.fetchall()
+        if rows and seed_ids:
+            cur.execute(
+                """
+                SELECT candidate.track_id, MAX(1 - (candidate.embedding <=> seed.embedding))
+                FROM track_embeddings candidate
+                JOIN track_embeddings seed ON seed.model_version = candidate.model_version
+                JOIN tracks t ON t.track_id = seed.track_id AND NOT t.excluded
+                WHERE candidate.track_id = ANY(%s) AND seed.track_id = ANY(%s)
+                GROUP BY candidate.track_id
+                """,
+                ([row[0] for row in rows], seed_ids),
+            )
+            affinities = dict(cur.fetchall())
+            rows.sort(
+                key=lambda row: row[3] + 0.035 * max(0.0, affinities.get(row[0], 0.0)),
+                reverse=True,
+            )
+            rows = rows[:top_k]
 
     if not rows:
+        record_quality_details(
+            "search_by_vibe",
+            requested_count=top_k,
+            hard_constraints={"liked_only": True, "excluded_filtered": True},
+            flags=["no_candidates"],
+        )
         return "（没有命中任何歌曲）"
+
+    similarities = [float(row[3]) for row in rows]
+    record_quality_details(
+        "search_by_vibe",
+        requested_count=top_k,
+        hard_constraints={"liked_only": True, "excluded_filtered": True},
+        embedding_coverage=1.0,
+        flags=[] if max(similarities) >= 0.20 else ["low_top_similarity"],
+    )
 
     lines = []
     for tid, name, artists, sim in rows:
@@ -242,18 +299,27 @@ async def recommend_like(
     seed = await asyncio.to_thread(resolve_reference, reference)
 
     if seed.kind == "not_found":
+        record_quality_details(
+            "recommend_like",
+            requested_count=top_k,
+            hard_constraints={"reference_resolved": False},
+            flags=["reference_not_found"],
+        )
         return f"REFERENCE_NOT_FOUND: {seed.raw_reference or reference}"
 
     # Step 8 (2026-06-04)：注入用户画像让 LLM 候选更贴近口味。数据不足时
     # profile=None，pipeline 优雅降级（recommend_like 的参考仍然主导）。
     profile = await asyncio.to_thread(get_user_profile, 7)
 
+    quality_metrics: dict = {}
     scored = await _recommend_pipeline(
         seed=seed,
         vibe=vibe,
         top_k=top_k,
         user_profile=profile,
+        quality_metrics=quality_metrics,
     )
+    _record_pipeline_quality("recommend_like", quality_metrics)
 
     if not scored:
         return "（没有解析出可用候选；建议换一个参考或风格描述）"
@@ -317,6 +383,12 @@ async def recommend_for_me(
     # 同步 DB + Memory views —— 丢线程池别阻塞 event loop（F3）
     profile = await asyncio.to_thread(get_user_profile, 7)
     if profile is None:
+        record_quality_details(
+            "recommend_for_me",
+            requested_count=top_k,
+            hard_constraints={"profile_available": False},
+            flags=["insufficient_profile"],
+        )
         return "INSUFFICIENT_DATA: 还没足够的播放数据做个性化推荐"
 
     # 构造 centroid seed
@@ -338,13 +410,17 @@ async def recommend_for_me(
 
     # rerank=False：centroid 抹平差异大的口味后无区分度，改用 LLM 候选顺序
     # （LLM prompt 已注入画像）。CLAP 重排留给 search_by_vibe / recommend_like。
+    quality_metrics: dict = {}
     scored = await _recommend_pipeline(
         seed=seed,
         vibe=vibe,
         top_k=top_k,
         user_profile=profile,
         rerank=False,
+        quality_metrics=quality_metrics,
     )
+    quality_metrics.setdefault("hard_constraints", {})["profile_available"] = True
+    _record_pipeline_quality("recommend_for_me", quality_metrics)
 
     if not scored:
         return (
@@ -395,6 +471,12 @@ async def discover_by_vibe(vibe: str, top_k: int = 8) -> str:
 
     v = (vibe or "").strip()
     if not v:
+        record_quality_details(
+            "discover_by_vibe",
+            requested_count=top_k,
+            hard_constraints={"vibe_present": False},
+            flags=["missing_vibe"],
+        )
         return "（discover_by_vibe 调用失败：vibe 为空）"
     top_k = max(1, min(int(top_k), 10))
 
@@ -412,13 +494,17 @@ async def discover_by_vibe(vibe: str, top_k: int = 8) -> str:
 
     # user_profile=None：不锚画像（尊重"换个路子"）。负向过滤（dislike/session/cooldown）
     # 由 _recommend_pipeline 内部照常执行，不受影响。
+    quality_metrics: dict = {}
     scored = await _recommend_pipeline(
         seed=seed,
         vibe=None,
         top_k=top_k,
         user_profile=None,
         rerank=True,
+        quality_metrics=quality_metrics,
     )
+    quality_metrics.setdefault("hard_constraints", {})["vibe_present"] = True
+    _record_pipeline_quality("discover_by_vibe", quality_metrics)
 
     if not scored:
         return "（没解析出可用的新歌候选；换个描述再试试）"
@@ -469,7 +555,19 @@ def pick_random_from_library(top_k: int = 8) -> str:
         rows = cur.fetchall()
 
     if not rows:
+        record_quality_details(
+            "pick_random_from_library",
+            requested_count=top_k,
+            hard_constraints={"liked_only": True, "excluded_filtered": True},
+            flags=["no_candidates"],
+        )
         return "（曲库里没有可推荐的歌）"
+
+    record_quality_details(
+        "pick_random_from_library",
+        requested_count=top_k,
+        hard_constraints={"liked_only": True, "excluded_filtered": True},
+    )
 
     lines = []
     for tid, name, artists in rows:
@@ -523,7 +621,25 @@ async def deep_discover(
         vibe=vibe, seed_track_ids=seed_track_ids, top_k=top_k, progress=progress
     )
     if not results:
+        record_quality_details(
+            "deep_discover",
+            requested_count=top_k,
+            hard_constraints={"provenance_present": False},
+            flags=["no_candidates"],
+        )
         return "（深度推荐没找到合适的新歌；换个方向，或在歌单地图上多选几首种子再试）"
+
+    record_quality_details(
+        "deep_discover",
+        requested_count=top_k,
+        hard_constraints={
+            "provenance_present": all(bool(result.recalled_by) for result in results),
+            "outside_liked": True,
+            "excluded_filtered": True,
+            "cooldown_filtered": True,
+        },
+        flags=[] if len(results) >= min(top_k, 3) else ["too_few_candidates"],
+    )
 
     # 候选行保持干净（Queue 解析不变）；来源信息另起一段，仅供 DJ 讲理由
     lines = [
@@ -583,6 +699,7 @@ async def play_track_by_name(query: str) -> str:
     title = rep.get("title") or "?"
     label = f"{artist_name} — {title}"
 
+    started_at = datetime.now(timezone.utc)
     ok, err = await start_play(track_id=track_id)
     if not ok:
         if err == "no_active_device":
@@ -597,13 +714,22 @@ async def play_track_by_name(query: str) -> str:
     # source='on_demand' 标记"用户点名要听的"，与 recommendation / liked_songs 区分。
     # set_now_playing 会自动把上一首移到 pending，等 SDK push finalize 时取回归因。
     set_now_playing(
-        NowPlayingMeta(track_id=track_id, source="on_demand", vibe_query=q)
+        NowPlayingMeta(
+            track_id=track_id, source="on_demand", vibe_query=q,
+            context_id=(get_current_state() or {}).get("archive_context_id"),
+            started_at_local=started_at,
+        )
     )
     return f"已开始播放「{label}」"
 
 
 @tool
-async def list_by_artist(artist: str, top_k: int = 8) -> str:
+async def list_by_artist(
+    artist: str,
+    top_k: int = 8,
+    scope: Literal["all", "liked_only", "outside_liked"] = "all",
+    vibe: Optional[str] = None,
+) -> str:
     """用户想听某个艺人的歌（泛指多首，不是某一首具体的）时使用 — 返回该艺人热门曲到 Queue。
 
     与其他工具的边界（很重要）：
@@ -629,6 +755,9 @@ async def list_by_artist(artist: str, top_k: int = 8) -> str:
     Args:
         artist: 干净的艺人名（去掉"我想听"/"来点"/"的歌"等修饰）。例: "陈奕迅" / "林俊杰"
         top_k: 返回候选数量，默认 8，最大 15。
+        scope: 候选范围。all=Spotify 全目录；liked_only=仅用户收藏；
+            outside_liked=排除用户收藏，用于曲库外发现。
+        vibe: 可选的当前场景或听感要求，例如同一艺人更轻、更安静的歌。
 
     Returns:
         多行文本，格式 "[n/a] artist — title  (id=track_id)"。
@@ -641,9 +770,44 @@ async def list_by_artist(artist: str, top_k: int = 8) -> str:
     # 确定性兜底清洗（防 "Green Day的歌曲" 这类残留污染 Spotify Search，见 §2.C）
     a = clean_music_query(artist or "")
     if not a:
+        record_quality_details(
+            "list_by_artist",
+            requested_count=top_k,
+            hard_constraints={"artist_present": False},
+            flags=["missing_artist"],
+        )
         return "（list_by_artist 调用失败：artist 为空）"
 
     top_k = max(1, min(int(top_k), 15))
+    if scope not in {"all", "liked_only", "outside_liked"}:
+        record_quality_details(
+            "list_by_artist",
+            requested_count=top_k,
+            hard_constraints={"valid_scope": False},
+            flags=["invalid_scope"],
+        )
+        return f"（list_by_artist 调用失败：未知 scope={scope}）"
+
+    def _apply_scope(items):  # noqa: ANN001 - 局部复用 ResolvedCandidate 列表
+        if scope == "all" or not items:
+            return items
+        ids = [item.track_id for item in items if item.track_id]
+        if not ids:
+            return []
+        try:
+            with conn_ctx() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT track_id FROM tracks "
+                    "WHERE in_liked_songs = TRUE AND track_id = ANY(%s);",
+                    (ids,),
+                )
+                liked = {row[0] for row in cur.fetchall()}
+        except Exception:  # noqa: BLE001
+            log.exception("list_by_artist 查询收藏范围失败")
+            return [] if scope == "liked_only" else items
+        if scope == "liked_only":
+            return [item for item in items if item.track_id in liked]
+        return [item for item in items if item.track_id not in liked]
 
     # ---- 1. Spotify artist search：拿规范名 + id（兼做存在性判定） ----
     def _resolve_artist() -> tuple[Optional[str], Optional[str]]:
@@ -660,40 +824,60 @@ async def list_by_artist(artist: str, top_k: int = 8) -> str:
         canonical, artist_id = await asyncio.to_thread(_resolve_artist)
     except Exception as e:  # noqa: BLE001
         log.warning("list_by_artist artist search 失败 artist=%r err=%s", a, e)
+        record_quality_details(
+            "list_by_artist",
+            requested_count=top_k,
+            hard_constraints={"artist_resolved": False},
+            flags=["spotify_artist_search_failed"],
+        )
         return f"（查询「{a}」的歌时 Spotify 出错：{type(e).__name__}）"
 
     if not canonical:
+        record_quality_details(
+            "list_by_artist",
+            requested_count=top_k,
+            hard_constraints={"artist_resolved": False},
+            flags=["artist_not_found"],
+        )
         return f"REFERENCE_NOT_FOUND: {a}"
 
+    from src.services.memory import build_exclusion_set
     from src.services.recommendation.itunes_enrich import _upsert_tracks
     from src.services.recommendation.types import ResolvedCandidate
+
+    exclusion = await asyncio.to_thread(build_exclusion_set)
 
     # ---- 2. LLM 召回该艺人本人的歌（按画像排序），n 比 top_k 多留验证损耗余量 ----
     n_gen = max(top_k * 2, 16)
     resolved: list[ResolvedCandidate] = []
+    generated_count = 0
+    verified_count = 0
     try:
+        from src.services.recommendation.artist_candidates import generate_artist_candidates
         from src.services.recommendation.user_profile import get_user_profile
-        from src.services.recommendation.artist_candidates import (
-            generate_artist_candidates,
-        )
 
         profile = await asyncio.to_thread(get_user_profile)  # None 也行，生成会降级
         llm_cands = await asyncio.to_thread(
-            generate_artist_candidates, canonical, profile, n_gen
+            generate_artist_candidates, canonical, profile, n_gen, vibe=vibe,
         )
+        generated_count = len(llm_cands)
 
         if llm_cands:
             # ---- 3. Spotify 验证存在性（artist:"X" track:"Y"），剔除幻觉候选 ----
             from src.services.recommendation.spotify_search import resolve_to_track_ids
 
-            verified = await resolve_to_track_ids(llm_cands)
+            verified = await resolve_to_track_ids(
+                llm_cands, required_artist_id=artist_id
+            )
+            verified_count = len(verified)
 
             # ---- 4. 剔黑名单（tracks.excluded） ----
             if verified:
                 from src.services.recommendation.pipeline import _filter_excluded
 
                 verified = await asyncio.to_thread(_filter_excluded, verified)
-            resolved = verified[:top_k]
+            eligible = [track for track in verified if track.track_id not in exclusion]
+            resolved = _apply_scope(eligible)[:top_k]
             log.info(
                 "list_by_artist LLM 召回 artist=%r: 生成 %d → 验证 %d → 取 %d",
                 canonical, len(llm_cands), len(verified), len(resolved),
@@ -702,12 +886,12 @@ async def list_by_artist(artist: str, top_k: int = 8) -> str:
         log.warning("list_by_artist LLM 召回失败，将退回热门榜 artist=%r err=%s", a, e)
 
     # ---- 5. 不足 top_k → get_artist_tracks 热门榜按序补齐（冷门艺人 / LLM 不熟兜底） ----
-    if len(resolved) < top_k:
+    if len(resolved) < top_k and not vibe:
         seen = {c.track_id for c in resolved}
 
         def _fetch_popular() -> list[dict]:
-            from src.services.spotify.auth import get_spotify_client
             from src.services.recommendation.reference_resolver import get_artist_tracks
+            from src.services.spotify.auth import get_spotify_client
 
             sp = get_spotify_client()
             # artist_top_tracks 已被 Spotify 删除 —— 走 #1 Search + #2 Albums 兜底
@@ -721,17 +905,16 @@ async def list_by_artist(artist: str, top_k: int = 8) -> str:
             log.warning("list_by_artist 热门榜兜底失败 artist=%r err=%s", a, e)
             popular = []
 
+        popular_candidates: list[ResolvedCandidate] = []
         for t in popular:
-            if len(resolved) >= top_k:
-                break
-            tid = t.get("id")
-            if not tid or tid in seen:
+            if artist_id and artist_id not in {
+                item.get("id") for item in (t.get("artists") or [])
+            }:
                 continue
-            seen.add(tid)
             artists = [x.get("name") for x in (t.get("artists") or []) if x.get("name")]
-            resolved.append(
+            popular_candidates.append(
                 ResolvedCandidate(
-                    track_id=tid,
+                    track_id=t.get("id") or "",
                     artist=artists[0] if artists else canonical,
                     title=t.get("name") or "",
                     spotify_uri=t.get("uri") or "",
@@ -740,8 +923,46 @@ async def list_by_artist(artist: str, top_k: int = 8) -> str:
                 )
             )
 
+        for candidate in _apply_scope(popular_candidates):
+            if len(resolved) >= top_k:
+                break
+            tid = candidate.track_id
+            if not tid or tid in seen or tid in exclusion:
+                continue
+            seen.add(tid)
+            resolved.append(candidate)
+
     if not resolved:
+        record_quality_details(
+            "list_by_artist",
+            requested_count=top_k,
+            hard_constraints={
+                "artist_resolved": True,
+                "artist_identity_verified": bool(artist_id),
+                "scope_applied": True,
+            },
+            flags=["no_vibe_candidates" if vibe else "no_candidates_in_scope"],
+            resolution_rate=(
+                verified_count / generated_count if generated_count else None
+            ),
+        )
+        if vibe:
+            return f"（没有找到「{canonical}」符合当前听感和范围的曲目）"
+        if scope != "all":
+            return f"NO_CANDIDATES_IN_SCOPE: {a} ({scope})"
         return f"REFERENCE_NOT_FOUND: {a}"
+
+    record_quality_details(
+        "list_by_artist",
+        requested_count=top_k,
+        hard_constraints={
+            "artist_resolved": True,
+            "artist_identity_verified": bool(artist_id),
+            "scope_applied": True,
+        },
+        flags=[] if len(resolved) >= min(top_k, 3) else ["too_few_candidates"],
+        resolution_rate=(verified_count / generated_count if generated_count else None),
+    )
 
     # ---- 6. upsert 最终 top_k（让 Queue 点播 / play_history / dislike 的 FK 成立） ----
     try:
@@ -780,27 +1001,15 @@ async def dislike_recommendation(
           LLM 刚推荐的新歌（不在 Liked Songs 里也能标）
 
     Args:
-        track_id: Spotify 22 位 base62 ID。**通常应由 LLM 从最近的 ToolMessage
-            上下文里提取**（search_by_vibe / recommend_like 输出每行的 id=xxx）。
-            如果用户说"这首"等代指、LLM 又确实拿不准，可以**留空**，工具会
-            自动取最近一条工具输出里 top-1 的候选。
+        track_id: Planner 从当前队列或在播状态确认的 Spotify 曲目 ID。
         reason: 一句话理由（可空）。例：用户原话片段。
 
     Returns:
         一句中文执行结果，给 responder 用。
     """
-    # ---- 推断 track_id（如果 LLM 没传） ----
+    track_id = (track_id or "").strip()
     if not track_id:
-        track_id = _infer_last_candidate_track_id()
-        if not track_id:
-            return (
-                "无法确定要标记哪首歌（最近没有候选歌列表，"
-                "也没收到 track_id）。请让用户明确指定。"
-            )
-
-    track_id = track_id.strip()
-    if not track_id:
-        return "（dislike_recommendation 调用失败：track_id 解析后为空）"
+        return "无法确定要标记哪首歌。请让用户明确指定曲目。"
 
     # ---- 取元数据用于回复文案（同步 DB 读丢线程池，别阻塞 event loop，见 F3）----
     name, artist = await asyncio.to_thread(_lookup_track, track_id)
@@ -816,41 +1025,6 @@ async def dislike_recommendation(
     if outcome == "not_found":
         return f"track_id {track_id} 不在本地 tracks 表，无法标记。"
     return f"已记录对「{label}」的不喜欢，下次不会再推这首了。"
-
-
-def _infer_last_candidate_track_id() -> Optional[str]:
-    """从 contextvar 里的当前 state 找最近一条候选歌的 top-1 track_id。
-
-    扫描 messages 倒序，遇到第一条 search_by_vibe / recommend_like /
-    recommend_for_me / list_by_artist 的 ToolMessage 就解析它的输出，
-    取 top-1 候选。找不到返回 None。
-    """
-    from src.agent.candidates import parse_candidates  # 避免顶部循环 import
-    from src.agent.state_context import get_current_state
-    from langchain_core.messages import ToolMessage
-
-    state = get_current_state()
-    if state is None:
-        return None
-
-    _RECOMMEND_TOOLS = {
-        "search_by_vibe",
-        "discover_by_vibe",
-        "deep_discover",
-        "pick_random_from_library",
-        "recommend_like",
-        "recommend_for_me",
-        "list_by_artist",
-    }
-    for msg in reversed(state.get("messages") or []):
-        if not isinstance(msg, ToolMessage):
-            continue
-        if getattr(msg, "name", None) not in _RECOMMEND_TOOLS:
-            continue
-        cands = parse_candidates(str(msg.content))
-        if cands:
-            return cands[0]["track_id"]
-    return None
 
 
 def _json_dumps(obj: dict) -> str:
@@ -908,19 +1082,19 @@ def _insert_play_history(params: tuple) -> None:
         cur.execute(_PLAY_HISTORY_INSERT_SQL, params)
 
 
-def _derive_source_from_state() -> tuple[str, Optional[str]]:
-    """扫 state_context 最近一条 ToolMessage 推断 source / vibe_query。
+def _derive_source_from_state(track_id: str | None = None) -> tuple[str, Optional[str]]:
+    """读取选中曲目的队列来源，兼容仅有历史消息的调用。"""
+    from langchain_core.messages import ToolMessage
 
-    返回:
-        - search_by_vibe   → ('liked_songs', <query>)
-        - recommend_like   → ('recommendation', <reference 与 vibe 的拼接>)
-        - 其他 / 无 state   → ('queue', None)
-    """
-    from langchain_core.messages import AIMessage, ToolMessage
-    from src.agent.state_context import get_current_state
-
+    from src.agent.candidates import matching_published_queue, queue_provenance
     state = get_current_state()
     if state is None:
+        return "queue", None
+
+    published = matching_published_queue(state)
+    if published and any(row["track_id"] == track_id for row in published["candidates"]):
+        return queue_provenance(published["tool"], published["args"])
+    if state.get("published_queue") is not None or state.get("visible_queue") is not None:
         return "queue", None
 
     msgs = state.get("messages") or []
@@ -962,29 +1136,7 @@ def _derive_source_from_state() -> tuple[str, Optional[str]]:
         if args:
             break
 
-    if name == "search_by_vibe":
-        return "liked_songs", args.get("query")
-    if name == "pick_random_from_library":
-        return "liked_songs", None
-    if name == "discover_by_vibe":
-        return "recommendation", (args.get("vibe") or "").strip() or None
-    if name == "deep_discover":
-        vibe = (args.get("vibe") or "").strip()
-        seeds = args.get("seed_track_ids") or []
-        label = vibe or (f"{len(seeds)} 首种子" if seeds else None)
-        return "recommendation", label
-    if name == "recommend_like":
-        ref = (args.get("reference") or "").strip()
-        vibe = (args.get("vibe") or "").strip()
-        joined = " | ".join(p for p in (ref, vibe) if p) or None
-        return "recommendation", joined
-    if name == "recommend_for_me":
-        vibe = (args.get("vibe") or "").strip() or None
-        return "recommendation", vibe
-    if name == "list_by_artist":
-        artist = (args.get("artist") or "").strip() or None
-        return "on_demand", artist
-    return "queue", None
+    return queue_provenance(name, args)
 
 
 async def _finalize_current_play() -> Optional[dict]:
@@ -1069,8 +1221,7 @@ async def play_song(track_id: Optional[str] = None) -> str:
     使用时机：
     - 用户明确说"放这首"/"听这个"/"播放 XXX" → 传 track_id
     - 用户说"继续放"/"接着听" → **留空 track_id**（resume 当前暂停的曲目）
-    - 用户用"刚那首"等代指 → LLM 应从上文 search_by_vibe / recommend_like 输出里
-      提取对应的 `id=...` 当 track_id 传入
+    - 用户用"第二首"等代指 → Planner 从当前队列或在播状态解析 `track_id`
 
     动作：
     1. 先把当前正在播的歌（如果有）写一条到 play_history（用 Spotify progress_ms 当 played_ms）
@@ -1088,12 +1239,8 @@ async def play_song(track_id: Optional[str] = None) -> str:
     Returns:
         一句中文执行结果。
     """
-    from src.agent.playback_state import (
-        NowPlayingMeta,
-        get_now_playing,
-        set_now_playing,
-    )
-    from src.services.spotify.playback import get_currently_playing, start_play
+    from src.agent.playback_state import NowPlayingMeta, set_now_playing
+    from src.services.spotify.playback import start_play
 
     tid = (track_id or "").strip() or None
 
@@ -1104,6 +1251,7 @@ async def play_song(track_id: Optional[str] = None) -> str:
         f"{artist} — {name}" if name else (f"track {tid}" if tid else "当前曲目")
     )
 
+    started_at = datetime.now(timezone.utc)
     ok, err = await start_play(track_id=tid)
     if not ok:
         if err == "no_active_device":
@@ -1119,9 +1267,19 @@ async def play_song(track_id: Optional[str] = None) -> str:
     # 移到 pending，等前端 SDK push /api/events/play 时由 events 路由 pop 出归因。
     # Round 2 起本工具不再 finalize（避免和 SDK 双写）。
     if tid:
-        source, vibe_query = _derive_source_from_state()
+        source, vibe_query = _derive_source_from_state(tid)
+        from src.agent.candidates import matching_published_queue
+
+        state = get_current_state() or {}
+        queue = matching_published_queue(state)
+        context_id = state.get("archive_context_id")
+        if queue and any(row["track_id"] == tid for row in queue["candidates"]):
+            context_id = state.get("published_queue_context_id") or context_id
         set_now_playing(
-            NowPlayingMeta(track_id=tid, source=source, vibe_query=vibe_query)
+            NowPlayingMeta(
+                track_id=tid, source=source, vibe_query=vibe_query,
+                context_id=context_id, started_at_local=started_at,
+            )
         )
         return (
             f"已开始播放「{label}」"

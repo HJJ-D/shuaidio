@@ -16,7 +16,7 @@
 2. **要 Spotify URI**（spotify:track:<id>），不是裸 ID。
 3. 单次最多 40 个 URI（旧端点是 50）。
 
-这里用 spotipy 的内部 `_get/_put/_delete`，复用它的 token 自动刷新 + 429 重试。
+这里用 Spotify 客户端的 `_get/_put/_delete`，复用 token 自动刷新与只读请求退避。
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ def saved_tracks_add(sp: spotipy.Spotify, track_ids: list[str]) -> None:
 
 
 def saved_tracks_remove(sp: spotipy.Spotify, track_ids: list[str]) -> None:
-    """从 Liked Songs 移除。迁移自 `sp.current_user_saved_tracks_delete`（已废 DELETE /me/tracks）。"""
+    """从 Liked Songs 移除。迁移自 `sp.current_user_saved_tracks_delete`。"""
     for i in range(0, len(track_ids), _MAX_PER_BATCH):
         chunk = track_ids[i : i + _MAX_PER_BATCH]
         uris = ",".join(_to_uri(t) for t in chunk)

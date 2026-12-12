@@ -156,7 +156,8 @@ def _subset_track_ids(genres: list[str], language: Optional[str]) -> Optional[se
         # genre 覆盖不到的语种（主要是 english/chinese）→ 标题字符集启发式
         with conn_ctx() as conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT track_id, name FROM tracks WHERE in_liked_songs = TRUE AND excluded = FALSE;"
+                "SELECT track_id, name FROM tracks "
+                "WHERE in_liked_songs = TRUE AND excluded = FALSE;"
             )
             rows = cur.fetchall()
         lang = language.lower()
@@ -219,7 +220,8 @@ def _seeds_random(subset_ids: Optional[set[str]], n: int) -> list[Seed]:
 async def _parse_vibe(vibe: str):
     """队首 LLM：vibe → {mood_vibe, genres, language}。失败降级为整串当 mood。"""
     from pydantic import BaseModel, Field
-    from src.agent.llm import get_llm
+
+    from src.agent.llm import get_llm, get_structured_llm, invoke_llm
 
     class VibeParse(BaseModel):
         mood_vibe: Optional[str] = Field(
@@ -240,14 +242,15 @@ async def _parse_vibe(vibe: str):
         )
 
     def _call() -> VibeParse:
-        llm = get_llm(temperature=0.1).with_structured_output(VibeParse)
-        return llm.invoke([
+        llm = get_structured_llm(get_llm(temperature=0.1, managed_retries=True), VibeParse)
+        return invoke_llm(llm, [
             ("system",
              "你是音乐推荐请求解析器。把用户的一句话拆成结构化字段：mood_vibe（情绪/场景/"
-             "声音描述）、genres（语种/曲风→Spotify genre 关键词）、language（genre 盖不到的语种）。"
+             "声音描述）、genres（语种/曲风→Spotify genre 关键词）、"
+             "language（genre 盖不到的语种）。"
              "只做翻译抽取，不要推荐具体歌。"),
             ("human", vibe),
-        ])
+        ], operation="deep_discover_vibe")
 
     try:
         return await asyncio.to_thread(_call)
@@ -282,7 +285,8 @@ async def _filter_seeds_by_dialect(seeds: list[Seed], target: str) -> list[Seed]
     if len(seeds) <= 1:
         return seeds
     from pydantic import BaseModel, Field
-    from src.agent.llm import get_llm
+
+    from src.agent.llm import get_llm, get_structured_llm, invoke_llm
 
     class _Keep(BaseModel):
         keep_indices: list[int] = Field(
@@ -292,13 +296,13 @@ async def _filter_seeds_by_dialect(seeds: list[Seed], target: str) -> list[Seed]
     listing = "\n".join(f"{i}. {s.artist} — {s.title}" for i, s in enumerate(seeds))
 
     def _call() -> _Keep:
-        llm = get_llm(temperature=0.0).with_structured_output(_Keep)
-        return llm.invoke([
+        llm = get_structured_llm(get_llm(temperature=0.0, managed_retries=True), _Keep)
+        return invoke_llm(llm, [
             ("system",
              f"你是音乐语种判别器。根据你对每首歌的事实认知，挑出【{target}】演唱的那些。"
              "依据演唱语言本身，不是艺人国籍；不确定就不选。"),
             ("human", listing),
-        ])
+        ], operation="deep_discover_dialect")
 
     try:
         res = await asyncio.to_thread(_call)
@@ -332,10 +336,12 @@ async def _select_seeds(vibe: Optional[str], seed_track_ids: Optional[list[str]]
             if not subset:  # 约束太严，库里没有 → 放开到全库，只靠 mood
                 subset = None
         if parse.mood_vibe:
-            from src.agent.tools import get_encoder
-            from src.agent.tools import _l2_normalize
+            from src.agent.tools import _l2_normalize, get_encoder
+
             emb = await asyncio.to_thread(
-                lambda: _l2_normalize(get_encoder().encode_text([parse.mood_vibe])[0]).astype(np.float32)
+                lambda: _l2_normalize(get_encoder().encode_text([parse.mood_vibe])[0]).astype(
+                    np.float32
+                )
             )
             seeds = await asyncio.to_thread(_clap_rank, emb, subset, SEED_N)
         else:

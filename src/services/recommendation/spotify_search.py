@@ -29,7 +29,11 @@ def _build_query(artist: str, title: str) -> str:
     return f"{a} {t}".strip()
 
 
-def _search_one_sync(sp, cand: LLMCandidate) -> Optional[ResolvedCandidate]:
+def _search_one_sync(
+    sp,
+    cand: LLMCandidate,
+    required_artist_id: Optional[str] = None,
+) -> Optional[ResolvedCandidate]:
     """单次同步 search，命中则返回 ResolvedCandidate，否则 None。"""
     q = _build_query(cand.artist, cand.title)
     try:
@@ -42,6 +46,12 @@ def _search_one_sync(sp, cand: LLMCandidate) -> Optional[ResolvedCandidate]:
     if not items:
         return None
     t = items[0]
+    # artist:"X" 是搜索提示，不是严格过滤器。艺人本人曲目场景必须再次核对 ID，
+    # 防止 Spotify 模糊搜索把翻唱、同名歌曲或合作方结果混进来。
+    if required_artist_id and required_artist_id not in {
+        a.get("id") for a in (t.get("artists") or [])
+    }:
+        return None
     artists = [a.get("name") for a in (t.get("artists") or []) if a.get("name")]
     return ResolvedCandidate(
         track_id=t.get("id") or "",
@@ -56,6 +66,7 @@ def _search_one_sync(sp, cand: LLMCandidate) -> Optional[ResolvedCandidate]:
 async def resolve_to_track_ids(
     candidates: list[LLMCandidate],
     concurrency: int = DEFAULT_CONCURRENCY,
+    required_artist_id: Optional[str] = None,
 ) -> list[ResolvedCandidate]:
     """并发把 LLM 候选解析成 Spotify track。未命中的直接丢掉。
 
@@ -72,7 +83,9 @@ async def resolve_to_track_ids(
 
     async def _one(c: LLMCandidate) -> Optional[ResolvedCandidate]:
         async with sem:
-            return await loop.run_in_executor(None, _search_one_sync, sp, c)
+            return await loop.run_in_executor(
+                None, _search_one_sync, sp, c, required_artist_id
+            )
 
     results = await asyncio.gather(*[_one(c) for c in candidates])
 

@@ -9,140 +9,109 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Callable
 
-import uuid
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-from langchain_core.messages import AIMessage, SystemMessage
-
-from src.agent.llm import Provider, get_llm
+from src.agent.llm import Provider, get_llm, invoke_llm
+from src.agent.message_context import current_turn
 from src.agent.state import DJState
 from src.agent.tools import DISCOVER_TOOLS, LIBRARY_TOOLS
+from src.agent.track_reference import resolve_track
 
-PLANNER_SYSTEM_PROMPT = """你是 MoodDJ 的执行规划层（不直接面向用户）。
-
-你的任务：基于对话历史和上下文，决定调用哪些工具。最终面向用户的回复
-由另一个节点（responder）生成，所以你**不要写给用户看的话**。
-
-# 工具能力边界（重要）
-
-CLAP 模型只懂音乐**音频语义**（音色、情绪、密度等），**不认识**艺人名、
-歌名、歌词、中文人名。所有按名字找歌的需求必须走 Spotify Web API，不要
-塞给 search_by_vibe。
-
-{mode_block}
-
-# 工具选择决策树
-
-判断用户最新一句话属于哪一类，按类选工具。
-**优先参考下方"已识别意图"标签**（intent_router 给的），它已经替你做了第一层分流：
-  - intent=play_by_name → 用户报了具体名字 → 走 A1 或 A2（绝不走 C 的 CLAP）
-  - intent=recommend    → 用户只描述了感觉，没报名字 → 走 C（CLAP）或 D
-  - intent=play         → 走 B（控制已出现/在放的歌）
-  - intent=remove       → 走 E 的删除/负反馈
-
-**如果下方"已解析槽位"非空**：那是 intent_router 已经清洗好的结构化结果，
-**直接当工具参数用**，不要再从对话原文里二次抽取/猜名字：
-  - 有 track（可含 artist）→ A1：play_track_by_name(query="artist - track" 或 track)
-  - 只有 artist → A2：list_by_artist(artist=该值)
-  - 只有 vibe → C：按上方「当前推荐来源」选 vibe 工具（library→search_by_vibe 翻英文；
-    discover→discover_by_vibe 用原话）
-  这些值可能是从上一轮**继承**来的（用户说了"随便推荐/换一个"），照常使用。
-
-A. 用户报了**具体的名字**（艺人或歌）。再细分两种：
-
-   A1. **点名某一首具体的歌**（"放周杰伦的晴天" / "听 Bon Iver - Holocene"）
-       → `play_track_by_name(query=干净的"艺人 - 歌名"或歌名)`
-       立即播放这一首。query 去掉"我想听"/"放点"等修饰，只留歌名（+艺人）。
-
-   A2. **只报了艺人、想听他的歌（不指定哪首）**（"想听点陈奕迅的歌" /
-       "来点林俊杰" / "放点周杰伦"）
-       → `list_by_artist(artist=干净的艺人名)`
-       返回该艺人一队热门曲到 Queue，让用户挑着听（**不是只播一首**）。
-       artist 去掉"想听点"/"的歌"等修饰，只留艺人名本身。
-
-   判断 A1 还是 A2：句子里出现了**具体歌名**就是 A1；只有艺人名、要"听他的歌/
-   来点他的"就是 A2。拿不准且只有艺人名时，优先 A2（给候选比直接播一首更安全）。
-
-B. **指代上文已出现的歌**（"放这首" / "刚那个" / "把第一首给我放了"）
-   → `play_song(track_id=从最近 ToolMessage 提取 id=...)`
-   如果上文从未出现过用户提的歌名，**不要**用 play_song（没有 track_id），
-   改走 A 的 play_track_by_name。
-
-C. **描述情绪 / 场景 / 曲风**（"雨夜安静的歌" / "温暖的民谣" / "想兴奋一点"）
-   → **按上方「当前推荐来源」选工具**：
-   - library 模式 → `search_by_vibe(query=英文 vibe 描述, top_k)`：用户 Liked Songs 内
-     CLAP 检索。query 必须是**英文**音乐描述词（mood + instrument + tempo + scene），
-     绝对不要塞中文、艺人名、歌名。
-     例："想听点雨天的歌" → query="rainy day melancholy indie songs with quiet guitar"
-   - discover 模式 → `discover_by_vibe(vibe=用户描述原话, top_k)`：曲库外发现新歌。
-     vibe **可中文**（"想要情绪自然宣泄的感觉"），不必翻译。
-
-D1. **以某艺人/某歌为参照要"类似的新发现"**（"像 Bon Iver 那种新歌"
-   / "周杰伦风格的别的歌"）—— **仅 discover 模式可用**
-   → `recommend_like(reference=参照原话, vibe?=可选英文风格修饰, top_k)`
-   返回**曲库外、其他艺人**的相似新歌候选给用户挑。
-   与 A2 区别：A2 给的是**该艺人本人**的歌；D1 给的是"像他但不是他"的别人的歌。
-   只有用户明确要"类似的 / 这种风格的别的歌 / 新歌"时才走 D1；
-   只说"想听 X 的歌"默认是 A2（听本人），不要擅自发散成 D1。
-   library 模式下没有 recommend_like —— 此时"想听 X 的"按 A2 走 list_by_artist。
-
-D2. **用户没给任何参考，纯想要推荐**（"给我推荐点歌" / "无聊放点什么"
-   / "今晚来点适合的" / "有啥新歌推荐"）
-   → **按上方「当前推荐来源」选工具**：
-   - discover 模式 → `recommend_for_me(vibe?=用户当下状态原话, top_k)`：基于用户近期
-     画像的个性化新歌。vibe 可中文可空。数据不足会返回 "INSUFFICIENT_DATA: ..."。
-   - library 模式 → `pick_random_from_library(top_k)`：从 Liked Songs 随机挑几首。
-   与 D1 的区别：句子里有无具体艺人/歌名参照点。
-   - "推荐点歌" / "无聊"            → 走 D2
-   - "像 Bon Iver 那种" / "周杰伦那" → 走 D1
-   - "类似《晴天》的"               → 走 D1
-
-E. **负反馈 / 删除 / 控制**
-   - "这首太难听" / "别再推" → `dislike_recommendation(track_id?, reason?)`
-     仅本地标 excluded，**非 destructive**。track_id 可省略，工具自动取最近 top-1。
-   - "从 Spotify 删掉" / "取消收藏" → `remove_from_library(track_id)`
-     **destructive**，执行前用户会被询问。track_id 必须是上文出现过的。
-   - "暂停" / "停一下" → `pause()`
-   - "下一首" / "切歌" → `skip()`
-   - "继续放" / "接着听" → `play_song()` 留空 track_id
-
-F. **问/用到"当前在播"** —— 上方"当前上下文"通常已注入在播歌曲，**优先直接读它**，
-   不必调工具。仅当上下文里没有在播信息、但用户明确问"我在听什么 / 这首是谁"，
-   或要"放点和正在听的这首类似的"（需要拿到这首的歌名/艺人再传给 recommend_like）
-   时，才调 `now_playing()` 取最新在播。
+PLANNER_BASE_PROMPT = """你是 MoodDJ 的执行规划层，不直接回复用户，只选择工具。
 
 # 通用规则
-
-- 一次轮次中 search_by_vibe / discover_by_vibe / pick_random_from_library / recommend_like / recommend_for_me / list_by_artist 各最多 1 次；结果够好就停。
-- 如果上下文已有合适的 candidates 列表，**不要**重复调检索类工具。
-- play_track_by_name 调完即结束本轮（已经在播了，不需要再返回候选）。
-- list_by_artist 调完即结束本轮（候选已进 Queue，用户会自己点；不要再调播放工具）。
-- 不确定时，宁可少调一个工具让 responder 反问用户，也不要乱调 search_by_vibe。
-- **再次强调 CLAP 边界**：search_by_vibe 只吃英文情绪/场景/曲风描述。任何句子里
-  出现了艺人名 / 歌名（含中文人名）都**不准**进 search_by_vibe，走 A1/A2/D。
-
-# 反思反馈（reflector 给的修订建议）
-
-如果下方"反思提示"非空，说明上一次工具结果不够好，必须按提示重新调一次工具，
-**不能直接停**。优先使用 revised_query（已经是英文，可直接当 query 参数）；
-若 revised_query 为空但有 note，按 note 自己重写一个更具体的英文 query。
-**特别**：
-- 如果 note 提示"用户需求不是 vibe 类"，不要再用 search_by_vibe，
-  改走 play_track_by_name / recommend_like 等合适的工具。
-- 如果 note 提示"改用 list_by_artist 重试"（按名找歌没命中艺人），就用
-  **已解析槽位里的 artist** 调 list_by_artist(artist=该值)，不要再走 play_track_by_name。
-
-# 停止条件
-
-当你认为已经收集到足够候选歌时，返回**一条没有 tool_calls 的消息**（content 可以是
-空字符串或一个简短的内部备注）。下游 responder 会接管，把候选歌包装成 DJ 风格的回复。
-
-# 当前上下文
-
-{context_block}
-{reflection_block}
+- intent_router 已完成语义分类、指代消解和槽位清洗；优先服从 request_kind，槽位直接
+  用作工具参数，不要从原文重新猜名字。
+- 一轮内每个检索/推荐工具最多调用一次；已有合适 candidates 时不要重复检索。
+- 按名字搜索必须走 Spotify 工具。search_by_vibe 只接受英文音频语义描述，绝不能包含
+  艺人名、歌名或中文人名。
+- play_track_by_name / list_by_artist 调完即结束本轮，不要紧接着调用其他工具。
+- 不确定时少调工具，让 responder 反问；不要为了必须调用而乱选工具。
+- 收集到足够结果后返回无 tool_calls 的消息，由 responder 接管。
 """
+
+_REQUEST_RULES: dict[str, str] = {
+    "exact_track": """# 当前请求：播放指定歌曲
+调用 play_track_by_name。query 使用已清洗的“artist - track”；没有 artist 时只传 track。""",
+    "artist_catalog": """# 当前请求：播放某艺人的歌
+调用 list_by_artist(artist=已清洗 artist)：library 模式传 scope="liked_only"，discover 模式
+传 scope="outside_liked"。有已解析的 vibe 时传入 vibe。返回该艺人的候选队列。""",
+    "similar_to_reference": """# 当前请求：基于艺人/歌曲寻找相似内容
+- discover 模式：调用 recommend_like(reference=artist/track 组成的干净参照或用户参照原话，
+  有已解析的 vibe 时一并传入)。
+- library 模式不提供 recommend_like：调用 list_by_artist(scope="liked_only")，给收藏中
+  该艺人本人的曲目。
+不要把参照艺人或歌曲塞进 search_by_vibe。""",
+    "vibe": """# 当前请求：按情绪/场景/曲风推荐
+- library 模式：调用 search_by_vibe，把已解析 vibe 翻译/扩写成英文音乐描述。
+- discover 模式：调用 discover_by_vibe(vibe=已解析 vibe)，中文可直接使用。""",
+    "open_recommendation": """# 当前请求：无参照的开放推荐
+- discover 模式：调用 recommend_for_me，vibe 可空；不要编造参照。
+- library 模式：调用 pick_random_from_library。""",
+    "playback_control": """# 当前请求：播放控制
+暂停/停止用 pause；下一首/切歌用 skip；继续/恢复用不带 track_id 的 play_song。""",
+    "candidate_playback": """# 当前请求：播放上文候选
+从最近 ToolMessage 找到用户指代项的 id，调用 play_song(track_id=id)。若上文没有可解析 id，
+不要猜 track_id，让 responder 反问。""",
+    "negative_feedback": """# 当前请求：负反馈
+调用 dislike_recommendation(track_id?, reason?)。这是本地排除，不是 Spotify 删除；未明确
+指代时 track_id 可省略，由工具取最近 top-1。""",
+    "library_remove": """# 当前请求：从 Spotify 收藏删除
+调用 remove_from_library(track_id=上文真实出现的 id)。这是 destructive 操作，executor 会
+负责 HITL；找不到 id 时不要猜，让 responder 反问。""",
+    "now_playing_query": """# 当前请求：询问或引用当前在播
+当前上下文已有在播信息时直接使用，不必调工具；没有信息时调用 now_playing。若用户要求
+相似新歌，取得歌曲/艺人后再调用 recommend_like。""",
+    "unknown": """# 当前请求：无法可靠判断
+不要调用工具，返回无 tool_calls 的内部消息，让 responder 向用户澄清。""",
+}
+
+_LEGACY_NAMED_RULES = """# 当前请求：按名字播放或寻找相似内容（兼容旧状态）
+- 有 track：play_track_by_name(query=artist - track 或 track)。
+- 只有 artist 且用户明确要相似/别的/新歌：discover 模式用 recommend_like，
+  library 模式用 list_by_artist。
+- 只有 artist 且想听本人：list_by_artist。任何名字都不能传给 search_by_vibe。"""
+
+_REFLECTION_RULES = """# Reflector 重试规则（优先级高于当前请求规则）
+反思提示非空代表上次结果不够好，必须按提示重新调用工具，不能直接停止。
+- revised_query 已是英文，优先直接用于 search_by_vibe。
+- note 要求改用 list_by_artist 时，用已解析 artist 调用它，不再调用按名播放工具。
+- note 指出不是 vibe 请求时，停止 search_by_vibe，改用提示指定的按名/相似推荐工具。
+"""
+
+# Router 分类后的工具硬边界。Prompt 负责引导，白名单负责阻止明显错误的调用真正执行。
+_ALLOWED_TOOLS_BY_KIND: dict[str, set[str]] = {
+    "exact_track": {"play_track_by_name"},
+    "artist_catalog": {"list_by_artist"},
+    "similar_to_reference": {"recommend_like", "list_by_artist"},
+    "vibe": {"search_by_vibe", "discover_by_vibe"},
+    "open_recommendation": {"recommend_for_me", "pick_random_from_library"},
+    "playback_control": {"pause", "skip", "play_song"},
+    "candidate_playback": {"play_song"},
+    "negative_feedback": {"dislike_recommendation"},
+    "library_remove": {"remove_from_library"},
+    "now_playing_query": {"now_playing", "recommend_like"},
+    # 旧 checkpoint 仍让 Planner 按原文在这三者中判断。
+    "legacy_named": {"play_track_by_name", "list_by_artist", "recommend_like"},
+}
+
+_TRACK_ACTIONS = {
+    "candidate_playback": "play_song",
+    "negative_feedback": "dislike_recommendation",
+    "library_remove": "remove_from_library",
+}
+
+
+def _call_message(name: str, args: dict) -> AIMessage:
+    return AIMessage(content="", tool_calls=[{
+        "name": name,
+        "args": args,
+        "id": "call_" + uuid.uuid4().hex[:8],
+        "type": "tool_call",
+    }])
 
 
 def _format_context(state: DJState) -> str:
@@ -153,6 +122,7 @@ def _format_context(state: DJState) -> str:
     （本次会话进行中的累积，docs/conversation_context.md §2.D）—— 那是"当下"的一部分。
     """
     from src.agent.session_context import format_session_context
+    from src.services.memory import format_long_term_for_prompt
 
     ctx = state.get("enriched_context") or {}
     parts = []
@@ -162,6 +132,11 @@ def _format_context(state: DJState) -> str:
         parts.append(f"- 现在时间：{ctx['now_iso']}")
     if state.get("intent"):
         parts.append(f"- 已识别意图：{state['intent']}")
+    request_kind = state.get("request_kind") or (state.get("pending_request") or {}).get(
+        "request_kind"
+    )
+    if request_kind:
+        parts.append(f"- 细分请求类型：{request_kind}")
 
     # 当前在播（用户问"这首是什么"或要"类似这首的歌"时，直接据此决策，无需再调 now_playing）
     np = ctx.get("now_playing")
@@ -186,29 +161,34 @@ def _format_context(state: DJState) -> str:
     if sc:
         parts.append(f"- 本次会话进行中：{sc}")
 
+    long_term = format_long_term_for_prompt(state.get("long_term_memories") or [])
+    if long_term:
+        parts.append(long_term)
+    from src.agent.nodes.long_term_memory import format_file_memory
+
+    if memory := format_file_memory(state):
+        parts.append(memory)
+
     return "\n".join(parts) if parts else "(无额外上下文)"
 
 
-_MODE_BLOCK_DISCOVER = """# 当前推荐来源：曲库外发现（discover）
-本模式给用户**发现曲库外的新歌**。推荐类请求按下表选工具
-（本模式只有这些推荐工具，没有 search_by_vibe / pick_random_from_library，别尝试调）：
-- 带情绪/场景/曲风描述（无具体名字）→ discover_by_vibe(vibe=用户描述原话，可中文)
-- 没有任何描述、纯"随便推点"        → recommend_for_me(vibe?=当下状态)
-- 以某艺人/歌为参照要"类似的新歌"   → recommend_like(reference=参照, vibe?)"""
+def _resolve_request_kind(state: DJState) -> str:
+    """取 Router 的细分类；兼容升级前没有 request_kind 的 checkpoint/eval 状态。"""
+    pending = state.get("pending_request") or {}
+    kind = state.get("request_kind") or pending.get("request_kind")
+    if kind:
+        return str(kind)
 
-_MODE_BLOCK_LIBRARY = """# 当前推荐来源：库内收藏（library）
-本模式只在用户**自己的 Liked Songs 内**推荐。推荐类请求按下表选工具
-（本模式没有 discover_by_vibe / recommend_like / recommend_for_me，别尝试调）：
-- 带情绪/场景/曲风描述（无具体名字）→ search_by_vibe(query=英文音乐描述词)
-- 没有任何描述、纯"随便推点"        → pick_random_from_library()
-"像某艺人的"这种，走 list_by_artist（放该艺人本人的歌）。"""
-
-
-def _format_mode(state: DJState) -> str:
-    """按 recommend_source 返回模式说明块。缺省按 discover（与前端默认一致）。"""
-    if state.get("recommend_source") == "library":
-        return _MODE_BLOCK_LIBRARY
-    return _MODE_BLOCK_DISCOVER
+    intent = state.get("intent")
+    if intent == "play_by_name":
+        return "exact_track" if pending.get("track") else "legacy_named"
+    if intent == "recommend":
+        return "vibe" if pending.get("vibe") else "open_recommendation"
+    if intent == "play":
+        return "playback_control"
+    if intent == "remove":
+        return "negative_feedback"
+    return "unknown"
 
 
 def _format_reflection(state: DJState) -> str:
@@ -225,11 +205,66 @@ def _format_reflection(state: DJState) -> str:
     return "\n".join(lines)
 
 
+def _build_system_prompt(state: DJState) -> str:
+    """按请求类型渐进式拼装 Planner 指令，不触发额外 LLM/工具调用。"""
+    kind = _resolve_request_kind(state)
+    request_rules = (
+        _LEGACY_NAMED_RULES
+        if kind == "legacy_named"
+        else _REQUEST_RULES.get(kind, _REQUEST_RULES["unknown"])
+    )
+    source = "library" if state.get("recommend_source") == "library" else "discover"
+    sections = [
+        PLANNER_BASE_PROMPT,
+        f"# 当前推荐来源\n{source}（可调用工具已按该模式物理隔离）",
+        request_rules,
+        f"# 当前上下文\n{_format_context(state)}",
+    ]
+    reflection = _format_reflection(state)
+    if reflection:
+        sections.extend((_REFLECTION_RULES, reflection))
+    return "\n\n".join(section.strip() for section in sections if section.strip())
+
+
+def _tool_name(tool_call) -> str:  # noqa: ANN001 - provider 可能返回 dict 或对象
+    if isinstance(tool_call, dict):
+        return str(tool_call.get("name") or "")
+    return str(getattr(tool_call, "name", "") or "")
+
+
+def _tool_calls_allowed(state: DJState, response: AIMessage) -> bool:
+    """确定性校验 Planner 输出是否符合 Router 分类；无调用视为合法停止。"""
+    calls = getattr(response, "tool_calls", None) or []
+    if not calls:
+        return True
+    kind = _resolve_request_kind(state)
+    allowed = _ALLOWED_TOOLS_BY_KIND.get(kind)
+    return allowed is not None and all(_tool_name(call) in allowed for call in calls)
+
+
+def _route_errors(state: DJState) -> list[str]:
+    """校验 Router 的 request_kind 与必要槽位是否自洽。"""
+    kind = _resolve_request_kind(state)
+    pending = state.get("pending_request") or {}
+    errors: list[str] = []
+    if kind == "exact_track" and not pending.get("track"):
+        errors.append("exact_track 缺少 track")
+    elif kind == "artist_catalog" and not pending.get("artist"):
+        errors.append("artist_catalog 缺少 artist")
+    elif kind == "similar_to_reference" and not (
+        pending.get("artist") or pending.get("track")
+    ):
+        errors.append("similar_to_reference 缺少 artist/track 参照")
+    elif kind == "vibe" and not pending.get("vibe"):
+        errors.append("vibe 请求缺少 vibe")
+    return errors
+
+
 def make_planner(
     provider: Provider | None = None,
     model: str | None = None,
 ) -> Callable[[DJState], dict]:
-    llm = get_llm(provider=provider, model=model, temperature=0.3)
+    llm = get_llm(provider=provider, model=model, temperature=0.3, managed_retries=True)
     # 按推荐来源模式预绑定两套工具集（物理隔离，详见 docs/recommend_source_toggle.md §3.5）。
     # 构造时各绑一次，planner 调用时按 state.recommend_source 选用 —— 杜绝路由漂移。
     _llm_discover = llm.bind_tools(DISCOVER_TOOLS)
@@ -246,29 +281,76 @@ def make_planner(
                 "seed_track_ids": state.get("seed_track_ids") or None,
                 "top_k": 8,
             }
-            ai = AIMessage(
-                content="",
-                tool_calls=[{
-                    "name": "deep_discover",
-                    "args": args,
-                    "id": "call_" + uuid.uuid4().hex[:8],
-                    "type": "tool_call",
-                }],
+            return {"messages": [_call_message("deep_discover", args)], "forced_tool": None}
+
+        turn = current_turn(state.get("messages") or [])
+        user = turn[0] if turn and isinstance(turn[0], HumanMessage) else None
+        track_tool = _TRACK_ACTIONS.get(_resolve_request_kind(state))
+        if track_tool:
+            text = user.text if user is not None else ""
+            track_id = resolve_track(state, text)
+            if not track_id:
+                return {"track_clarification": "你指哪一首？告诉我曲名，或者它在当前队列里的序号。"}
+            args = {"track_id": track_id}
+            if track_tool == "dislike_recommendation":
+                args["reason"] = text
+            return {"messages": [_call_message(track_tool, args)]}
+
+        pending = state.get("pending_request") or {}
+        artist, vibe = pending.get("artist"), pending.get("vibe")
+        if _resolve_request_kind(state) == "artist_catalog" and artist and vibe:
+            scope = "liked_only" if state.get("recommend_source") == "library" else "outside_liked"
+            return {"messages": [_call_message("list_by_artist", {
+                "artist": artist, "vibe": vibe, "scope": scope,
+            })]}
+
+        route_errors = _route_errors(state)
+        if route_errors:
+            return {
+                "messages": [
+                    AIMessage(content="路由结果不完整：" + "；".join(route_errors), name="planner")
+                ],
+                "reflection_note": "；".join(route_errors),
+            }
+
+        # Reflector 已经给出具体工具和参数时，仍经过 Planner 节点，但无需再请求一次 LLM。
+        retry = state.get("reflection_retry")
+        if retry:
+            target = str(retry.get("tool") or "")
+            available = (
+                LIBRARY_TOOLS
+                if state.get("recommend_source") == "library"
+                else DISCOVER_TOOLS
             )
-            return {"messages": [ai], "forced_tool": None}
+            available_names = {tool.name for tool in available}
+            allowed_for_kind = _ALLOWED_TOOLS_BY_KIND.get(
+                _resolve_request_kind(state), set()
+            )
+            if target in available_names and target in allowed_for_kind:
+                ai = _call_message(target, dict(retry.get("args") or {}))
+                return {
+                    "messages": [ai],
+                    "reflection_retry": None,
+                    "revised_query": None,
+                }
+            return {
+                "messages": [
+                    AIMessage(content="反思重试工具不符合当前请求或推荐模式", name="planner")
+                ],
+                "reflection_retry": None,
+                "revised_query": None,
+            }
 
         llm_with_tools = (
             _llm_library if state.get("recommend_source") == "library" else _llm_discover
         )
-        system = SystemMessage(
-            content=PLANNER_SYSTEM_PROMPT.format(
-                mode_block=_format_mode(state),
-                context_block=_format_context(state),
-                reflection_block=_format_reflection(state),
-            )
-        )
-        # 不修改原 messages，仅在请求时拼上 system
-        response = llm_with_tools.invoke([system, *state["messages"]])
+        system = SystemMessage(content=_build_system_prompt(state))
+        messages = [system, user] if user is not None else [system]
+        response = invoke_llm(llm_with_tools, messages, operation="planner")
+        if not _tool_calls_allowed(state, response):
+            response = AIMessage(content="规划结果违反 request_kind 工具边界，停止执行并澄清")
+        if not response.tool_calls:
+            response = response.model_copy(update={"name": "planner"})
         # 重置 revised_query（已被消费），保留 reflection_count 给后续判断
         return {"messages": [response], "revised_query": None}
 

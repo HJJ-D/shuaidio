@@ -14,6 +14,10 @@ search_by_vibe / recommend_like 工具返回的是纯文本格式（每行一首
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.agent.state import CandidateQueue, DJState, VisibleTrack
 
 # similarity 段: 数字或 "n/a"
 # id 段: 只捕获 base62 字符（22 位 Spotify track ID），后面可能跟 ", new=true" 等 meta
@@ -53,3 +57,42 @@ def parse_candidates(raw: str) -> list[dict]:
             }
         )
     return out
+
+
+def visible_tracks(state: DJState) -> list[VisibleTrack]:
+    """前端可随请求提交眼前的队列，自动续播时它优先于对话已发布的队列。"""
+    tracks = state.get("visible_queue")
+    if tracks is not None:
+        return tracks
+    queue = state.get("published_queue")
+    return queue["candidates"] if queue else []
+
+
+def matching_published_queue(state: DJState) -> CandidateQueue | None:
+    """只有实际曲序与已发布的队列一致时，才复用检索来源。"""
+    queue = state.get("published_queue")
+    visible = state.get("visible_queue")
+    if queue and (visible is None or [row["track_id"] for row in visible] == [
+        row["track_id"] for row in queue["candidates"]
+    ]):
+        return queue
+    return None
+
+
+def queue_provenance(tool: str, args: dict) -> tuple[str, str | None]:
+    if tool == "search_by_vibe":
+        return "liked_songs", args.get("query")
+    if tool == "pick_random_from_library":
+        return "liked_songs", None
+    vibe = (args.get("vibe") or "").strip()
+    if tool == "deep_discover":
+        seeds = args.get("seed_track_ids") or []
+        return "recommendation", vibe or (f"{len(seeds)} 首种子" if seeds else None)
+    if tool == "recommend_like":
+        reference = (args.get("reference") or "").strip()
+        return "recommendation", " | ".join(value for value in (reference, vibe) if value) or None
+    if tool in {"recommend_for_me", "discover_by_vibe"}:
+        return "recommendation", vibe or None
+    if tool == "list_by_artist":
+        return "on_demand", (args.get("artist") or "").strip() or None
+    return "queue", None

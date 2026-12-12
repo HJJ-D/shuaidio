@@ -1,9 +1,8 @@
 """当前在播歌曲的统一获取 + 格式化。
 
 供三处复用，避免逻辑分散：
-- responder 节点：把"正在播放：xxx"注入 DJ system prompt（**聊天路径也经过 responder**，
-  所以这是让 DJ 永远知道用户在听什么的关键落点）
-- context_enricher 节点：注入 planner 上下文（非聊天路径，让规划层也能感知在播）
+- responder 节点：工具执行后重新获取在播状态，注入 DJ system prompt
+- context_enricher 节点：为 planner 和闲聊回复提供本轮在播快照
 - now_playing 工具：用户显式问"我在听什么"或需要基于在播做后续动作时，planner 可调
 
 数据来源：

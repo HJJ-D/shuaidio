@@ -12,6 +12,7 @@ import asyncio
 import logging
 from typing import Optional
 
+from src.db.connection import conn_ctx
 from src.services.recommendation.itunes_enrich import ensure_embeddings
 from src.services.recommendation.library_anchor import find_library_anchors
 from src.services.recommendation.llm_candidates import generate_candidates
@@ -22,7 +23,6 @@ from src.services.recommendation.types import (
     ResolvedSeed,
     ScoredCandidate,
 )
-from src.db.connection import conn_ctx
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +47,21 @@ def _filter_excluded(candidates: list[ResolvedCandidate]) -> list[ResolvedCandid
     return [c for c in candidates if c.track_id not in excluded]
 
 
+def _filter_liked(candidates: list[ResolvedCandidate]) -> list[ResolvedCandidate]:
+    """曲库外推荐硬约束：剔除已经属于用户 Liked Songs 的候选。"""
+    if not candidates:
+        return []
+    ids = [candidate.track_id for candidate in candidates]
+    with conn_ctx() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT track_id FROM tracks "
+            "WHERE in_liked_songs = TRUE AND track_id = ANY(%s);",
+            (ids,),
+        )
+        liked = {row[0] for row in cur.fetchall()}
+    return [candidate for candidate in candidates if candidate.track_id not in liked]
+
+
 async def _recommend_pipeline(
     seed: ResolvedSeed,
     vibe: Optional[str],
@@ -54,6 +69,8 @@ async def _recommend_pipeline(
     user_profile=None,  # noqa: ANN001 — Step 8 升级时启用
     n_llm_candidates: int = 20,
     rerank: bool = True,
+    exclude_liked: bool = True,
+    quality_metrics: Optional[dict] = None,
 ) -> list[ScoredCandidate]:
     """完整推荐流水线。
 
@@ -62,11 +79,27 @@ async def _recommend_pipeline(
             False 时跳过重排、按 LLM 候选顺序直出（recommend_for_me）—— 因为
             画像 centroid 平均了差异很大的歌，实测重排分数全挤 0 附近无区分度，
             而 LLM prompt 已注入画像、其输出顺序本身就是口味判断。
+        exclude_liked: 是否剔除用户已经收藏的歌曲。当前调用方都是曲库外推荐工具。
+        quality_metrics: 可选可变 dict，回填解析率、embedding 覆盖率与硬约束结果。
 
     Returns:
         list[ScoredCandidate]：rerank=True 时按相似度降序，否则按 LLM 顺序
         （similarity=NaN）。可能少于 top_k（决策 1：直接返回，由上层附说明文字）。
     """
+    metrics = quality_metrics if quality_metrics is not None else {}
+    metrics.update(
+        {
+            "requested_count": top_k,
+            "seed_embedding_available": seed.embedding is not None,
+            "hard_constraints": {
+                "reference_resolved": seed.kind != "not_found",
+                "spotify_verified": True,
+                "excluded_filtered": True,
+                "cooldown_filtered": True,
+                "outside_liked": True,
+            },
+        }
+    )
     if seed.kind == "not_found":
         # reference 解析失败 — 调用方应在 pipeline 之外处理（决策 5）
         log.warning("pipeline 收到 not_found seed，直接返回空")
@@ -98,21 +131,37 @@ async def _recommend_pipeline(
         library_anchors=anchors,
     )
     if not llm_cands:
+        metrics["generated_count"] = 0
+        metrics.setdefault("flags", []).append("llm_candidates_empty")
         log.warning("LLM 候选为空")
         return []
+    metrics["generated_count"] = len(llm_cands)
     log.info("LLM 候选: %d 首", len(llm_cands))
 
     # ---- 2. Spotify Search 并发解析 ----
     resolved = await resolve_to_track_ids(llm_cands)
     if not resolved:
+        metrics["resolved_count"] = 0
+        metrics["resolution_rate"] = 0.0
+        metrics.setdefault("flags", []).append("spotify_resolution_empty")
         log.warning("Spotify Search 全部未命中")
         return []
+    metrics["resolved_count"] = len(resolved)
+    metrics["resolution_rate"] = len(resolved) / len(llm_cands)
 
     # ---- 3. 过滤黑名单（同步 DB 丢线程池，F3）----
     resolved = await asyncio.to_thread(_filter_excluded, resolved)
     if not resolved:
+        metrics.setdefault("flags", []).append("all_candidates_excluded")
         log.warning("过滤黑名单后无候选")
         return []
+
+    if exclude_liked:
+        resolved = await asyncio.to_thread(_filter_liked, resolved)
+        if not resolved:
+            metrics.setdefault("flags", []).append("all_candidates_already_liked")
+            log.warning("过滤 Liked Songs 后无曲库外候选")
+            return []
 
     # ---- 3.5 中期-A 去重：session_*_ids + 近 24h cooldown ----
     # 放在 iTunes/CLAP 之前，避免给本轮不会用的歌做下载和 encoding 的浪费工作。
@@ -126,6 +175,7 @@ async def _recommend_pipeline(
         if dropped:
             log.info("session/cooldown 过滤掉 %d 个候选", dropped)
     if not resolved:
+        metrics.setdefault("flags", []).append("all_candidates_in_cooldown")
         log.warning("session/cooldown 过滤后无候选")
         return []
 
@@ -133,6 +183,8 @@ async def _recommend_pipeline(
     # 即便不重排也要跑：候选得进 tracks 表（Queue 点播的 FK），且前端 Queue/Gauges
     # 的 perception 4 轴是从 embedding 派生的。
     embeddings = await ensure_embeddings(resolved)
+    embedded = sum(1 for candidate in resolved if embeddings.get(candidate.track_id) is not None)
+    metrics["embedding_coverage"] = embedded / len(resolved) if resolved else 0.0
 
     # ---- 5. 重排（或按 LLM 顺序直出）----
     if not rerank:
@@ -149,6 +201,7 @@ async def _recommend_pipeline(
             for c in resolved[:top_k]
         ]
         log.info("不重排，按 LLM 顺序返回 %d 首", len(top))
+        metrics["returned_count"] = len(top)
         return top
 
     top = rerank_by_seed(
@@ -158,4 +211,5 @@ async def _recommend_pipeline(
         top_k=top_k,
     )
     log.info("重排后返回 top_k=%d，实际 %d 首", top_k, len(top))
+    metrics["returned_count"] = len(top)
     return top

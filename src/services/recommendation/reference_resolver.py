@@ -149,6 +149,13 @@ def get_artist_tracks(
         return []
 
     tracks = _search_artist_tracks(sp, name)  # #1
+    if artist_id:
+        tracks = [
+            track
+            for track in tracks
+            if artist_id
+            in {artist.get("id") for artist in (track.get("artists") or [])}
+        ]
     if len(tracks) >= _THIN_RESULT_THRESHOLD:
         return tracks[:limit]
 
@@ -156,6 +163,13 @@ def get_artist_tracks(
     aid = artist_id or _lookup_artist_id(sp, name)
     if aid:
         fallback = _artist_tracks_via_albums(sp, aid, limit)
+        if artist_id:
+            fallback = [
+                track
+                for track in fallback
+                if artist_id
+                in {artist.get("id") for artist in (track.get("artists") or [])}
+            ]
         if fallback:
             seen = {t.get("id") for t in tracks}
             tracks = tracks + [t for t in fallback if t.get("id") not in seen]

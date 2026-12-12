@@ -27,7 +27,7 @@ def update_session_context(
 ) -> dict:
     """读上一轮 session_context + 本轮 pending_request，累积出新的 session_context。
 
-    由 context_enricher 在 intent_router 之后调用（此时 pending_request 已写好）。
+    由 intent_router 用本轮刚解析出的 pending_request 调用。
     纯函数，不改入参。
     """
     sc = dict(prev or {})

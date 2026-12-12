@@ -15,7 +15,9 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -27,6 +29,8 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tracers.langchain import wait_for_all_tracers
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
@@ -59,18 +63,18 @@ def _print_message(msg) -> None:
         print(f"  [工具返回] {preview}")
 
 
-def main() -> None:
+async def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--provider",
-        choices=["anthropic", "openai", "google"],
+        choices=["anthropic", "openai", "google", "zhipu"],
         default=None,
-        help="LLM provider，默认读 LLM_PROVIDER 环境变量或回退到 google (Gemini)",
+        help="LLM provider，默认读 LLM_PROVIDER 环境变量或回退到 openai (GPT-5.4-mini)",
     )
     parser.add_argument(
         "--model",
         default=None,
-        help="模型 ID，覆盖默认值（google=gemini-2.5-flash, openai=gpt-5.4-mini, anthropic=claude-sonnet-4-6）",
+        help="模型 ID，覆盖默认值（openai=gpt-5.4-mini, zhipu=glm-4-flash）",
     )
     parser.add_argument(
         "--verbose",
@@ -88,7 +92,8 @@ def main() -> None:
 
     print("[DJ 已就绪。输入空行退出。]\n")
 
-    messages: list = []
+    config = RunnableConfig(metadata={"thread_id": str(uuid.uuid4())}, tags=["cli"])
+    state: dict = {}
     while True:
         try:
             user_input = input("你 > ").strip()
@@ -99,14 +104,12 @@ def main() -> None:
             print("再见。")
             return
 
-        messages.append(HumanMessage(content=user_input))
+        messages = [*(state.get("messages") or []), HumanMessage(content=user_input)]
 
         try:
-            result = agent.invoke({"messages": messages})
+            result = await agent.ainvoke({**state, "messages": messages}, config=config)
         except Exception as e:
             print(f"[错误] {type(e).__name__}: {e}")
-            # 出错时撤回这一轮，避免污染后续对话
-            messages.pop()
             continue
 
         new_messages = result["messages"][len(messages):]
@@ -114,8 +117,11 @@ def main() -> None:
             _print_message(msg)
         print()
 
-        messages = result["messages"]
+        state = result
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        asyncio.run(main())
+    finally:
+        wait_for_all_tracers()

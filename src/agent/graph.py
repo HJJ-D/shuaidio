@@ -1,41 +1,26 @@
 """MoodDJ Agent 主状态图。
 
-显式 StateGraph（不是 prebuilt create_react_agent），多节点 + 条件边。
-
 ```
-START
-  ↓
-intent_router
-  ↓
-[intent == "chat"?]
-  ├── yes ─────────────────────────────────────────┐
-  ↓                                                │
-context_enricher                                   │
-  ↓                                                │
-planner ◄────────────────────────────┐             │
-  ↓                                  │             │
-[has tool_calls?]                    │             │
-  ├── yes → executor (HITL)          │             │
-  │           ↓                      │             │
-  │         reflector                │             │
-  │           ↓                      │             │
-  │      [action]                    │             │
-  │       ├── retry ─────────────────┘             │
-  │       └── ok / cap ───────────────────┐        │
-  └── no ───────────────────────────────► responder ◄┘
-                                              ↓
-                                             END
+START ─┬─ intent_router ─────┐
+       └─ context_enricher ──┴─ long_term_memory_capture
+                                  ├─ chat → responder → END
+                                  └─ planner ─┬─ 无工具 → responder
+                                              └─ executor (HITL) → reflector
+                                                                     ├─ retry → planner
+                                                                     └─ ok / cap → responder
 ```
-
-Phase 4.2b 主要变化:
-- executor 内置 HITL interrupt（拦截 destructive tools）
-- 新增 reflector 节点 + retry 边
-- compile 时挂 PostgresSaver checkpointer（interrupt 必须）
 """
 
 from __future__ import annotations
 
+import asyncio
+import sys
+from collections.abc import Awaitable, Callable
+from inspect import iscoroutinefunction
+
 from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableConfig
+from langchain_core.runnables.config import set_config_context
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -44,15 +29,18 @@ from src.agent.llm import Provider
 from src.agent.nodes.context_enricher import context_enricher
 from src.agent.nodes.executor import executor
 from src.agent.nodes.intent_router import make_intent_router
+from src.agent.nodes.long_term_memory import long_term_memory_capture
 from src.agent.nodes.planner import make_planner
 from src.agent.nodes.reflector import make_reflector
 from src.agent.nodes.responder import make_responder
 from src.agent.state import DJState
 
 
-def _route_after_intent(state: DJState) -> str:
-    """intent_router 之后：闲聊直接到 responder，其余走 enricher → planner 链。"""
-    return "responder" if state.get("intent") == "chat" else "context_enricher"
+def _route_after_context(state: DJState) -> str:
+    """意图与上下文就绪后，闲聊直接回复，其余交给 Planner。"""
+    if state.get("intent") == "chat" and state.get("forced_tool") != "deep_discover":
+        return "responder"
+    return "planner"
 
 
 def _route_after_planner(state: DJState) -> str:
@@ -66,6 +54,26 @@ def _route_after_planner(state: DJState) -> str:
 def _route_after_reflector(state: DJState) -> str:
     """reflector 之后：retry → planner 重跑；ok / cap → responder 收尾。"""
     return "planner" if state.get("reflection_action") == "retry" else "responder"
+
+
+def _with_node_config(node: Callable[[DJState], dict | Awaitable[dict]]) -> Callable:
+    """在 Python 3.10 的异步图执行中把节点回调传给内部模型。"""
+    if sys.version_info >= (3, 11):
+        return node
+
+    if iscoroutinefunction(node):
+
+        async def async_node(state: DJState, *, config: RunnableConfig) -> dict:
+            with set_config_context(config) as context:
+                return await context.run(asyncio.create_task, node(state))
+
+        return async_node
+
+    def sync_node(state: DJState, *, config: RunnableConfig) -> dict:
+        with set_config_context(config) as context:
+            return context.run(node, state)
+
+    return sync_node
 
 
 def build_agent(
@@ -95,20 +103,22 @@ def build_agent(
 
     graph = StateGraph(DJState)
 
-    graph.add_node("intent_router", intent_router)
+    graph.add_node("intent_router", _with_node_config(intent_router))
+    graph.add_node("long_term_memory_capture", long_term_memory_capture)
     graph.add_node("context_enricher", context_enricher)
-    graph.add_node("planner", planner)
+    graph.add_node("planner", _with_node_config(planner))
     graph.add_node("executor", executor)
-    graph.add_node("reflector", reflector)
-    graph.add_node("responder", responder)
+    graph.add_node("reflector", _with_node_config(reflector))
+    graph.add_node("responder", _with_node_config(responder))
 
     graph.add_edge(START, "intent_router")
+    graph.add_edge(START, "context_enricher")
+    graph.add_edge(["intent_router", "context_enricher"], "long_term_memory_capture")
     graph.add_conditional_edges(
-        "intent_router",
-        _route_after_intent,
-        {"responder": "responder", "context_enricher": "context_enricher"},
+        "long_term_memory_capture",
+        _route_after_context,
+        {"responder": "responder", "planner": "planner"},
     )
-    graph.add_edge("context_enricher", "planner")
     graph.add_conditional_edges(
         "planner",
         _route_after_planner,
@@ -122,4 +132,4 @@ def build_agent(
     )
     graph.add_edge("responder", END)
 
-    return graph.compile(checkpointer=checkpointer)
+    return graph.compile(checkpointer=checkpointer, name="MoodDJ")
